@@ -361,6 +361,15 @@ sc_single_transmit(struct sc_card *card, struct sc_apdu *apdu)
 	int rv;
 
 	LOG_FUNC_CALLED(ctx);
+#ifdef ENABLE_SM
+	/* A failed protected channel must never fall through to plain transmit,
+	 * including APDUs marked NO_SM by an internal caller. */
+	if ((card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+			&& ((card->sm_ctx.sm_flags & SC_SM_FLAGS_FAILED)
+				|| ((card->sm_ctx.sm_flags & SC_SM_FLAGS_REQUIRED)
+					&& card->sm_ctx.sm_mode != SM_MODE_TRANSMIT)))
+		LOG_FUNC_RETURN(ctx, SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+#endif
 	if (card->reader->ops->transmit == NULL)
 		LOG_TEST_RET(card->ctx, SC_ERROR_NOT_SUPPORTED, "cannot transmit APDU");
 
@@ -637,6 +646,9 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 
 	if (r == SC_ERROR_CARD_RESET || r == SC_ERROR_READER_REATTACHED) {
 		/* give card driver a chance to react on resets */
+#ifdef ENABLE_SM
+		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
+#endif
 		if (card->ops->card_reader_lock_obtained)
 			card->ops->card_reader_lock_obtained(card, 1);
 	}

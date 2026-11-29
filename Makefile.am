@@ -12,6 +12,7 @@ MAINTAINERCLEANFILES = \
 	$(srcdir)/m4/ltoptions.m4 \
 	$(srcdir)/packaged
 EXTRA_DIST = Makefile.mak VERSION.mk
+EXTRA_DIST += tests/edo2-ddo-offline/ef-dir.bin
 
 DISTCHECK_CONFIGURE_FLAGS = --with-completiondir=/tmp
 

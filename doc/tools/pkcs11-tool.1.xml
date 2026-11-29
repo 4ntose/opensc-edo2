@@ -264,6 +264,26 @@
 				</varlistentry>
 
 				<varlistentry>
+					<term><option>--login-sequence</option> <replaceable>selector</replaceable></term>
+					<listitem><para>Authenticate to the token selected by an exact token label or a
+					PKCS #11 URI. This option may be repeated. After each successful login,
+					<command>pkcs11-tool</command> refreshes the token-present slot list before
+					resolving the next selector. Sessions opened for earlier stages remain open
+					until the requested operation completes. A selector must match exactly one
+					token. If no token matches or the selected token disappears, the tool displays
+					the refreshed list of available tokens before closing sessions opened by the
+					sequence. Credentials are
+					requested interactively and are never accepted as part of a selector URI.</para></listitem>
+				</varlistentry>
+
+				<varlistentry>
+					<term><option>--login-prompt</option> <replaceable>label</replaceable></term>
+					<listitem><para>Set the hidden-input prompt label for the immediately preceding
+					<option>--login-sequence</option> stage. It can be repeated once after each
+					stage. Without it, the token label is used in a generic credential prompt.</para></listitem>
+				</varlistentry>
+
+				<varlistentry>
 					<term>
 						<option>--login-type</option>
 					</term>
@@ -814,6 +834,17 @@ pkcs11-tool --write-object EC_public.der --id "$ID" \
 
 			List private keys:
 				<programlisting>pkcs11-tool --login --list-objects --type privkey</programlisting>
+
+			For tokens that expose successive authentication roles as separate PKCS #11
+			tokens, authenticate to each role in one process. Selectors below are exact token
+			labels; PKCS #11 URIs containing token or slot attributes can also be used.
+			The tool prompts with hidden input and keeps each session open through the action:
+			<programlisting>pkcs11-tool --login-sequence 'CAN' --login-prompt CAN \
+  --login-sequence 'identity-authentication' --login-prompt PIN1 \
+  --list-objects</programlisting>
+			For example, a signing operation can use the same sequence followed by
+			<option>--sign</option>, <option>--mechanism</option> and the usual key and input
+			options. The traditional <option>--login</option> behavior is unchanged.
 
 			Sign some data stored in file <filename>data</filename>
 			using the private key with ID <varname>ID</varname> and

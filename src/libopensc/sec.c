@@ -203,6 +203,15 @@ int sc_pin_cmd(sc_card_t *card, struct sc_pin_cmd_data *data,
 	LOG_FUNC_CALLED(card->ctx);
 
 	debug = card->ctx->debug;
+	/* This summary is deliberately emitted before PIN-operation debug
+	 * suppression. Never include PIN/CAN buffers or their contents here. */
+	if (data->cmd != SC_PIN_CMD_GET_INFO && card->ops->pin_cmd) {
+		sc_log(card->ctx,
+			"PIN callback dispatch: driver=%s cmd=%d type=%u ref=%d flags=0x%x length=%lu",
+			card->driver ? card->driver->short_name : "(unknown)",
+			data->cmd, data->pin_type, data->pin_reference, data->flags,
+			(unsigned long)data->pin1.len);
+	}
 	if (data->cmd != SC_PIN_CMD_GET_INFO
 			&& card->ctx->debug < SC_LOG_DEBUG_PIN) {
 		card->ctx->debug = 0;
@@ -255,6 +264,8 @@ int sc_pin_cmd(sc_card_t *card, struct sc_pin_cmd_data *data,
 		r = SC_ERROR_NOT_SUPPORTED;
 	}
 	card->ctx->debug = debug;
+	if (data->cmd != SC_PIN_CMD_GET_INFO && card->ops->pin_cmd)
+		sc_log(card->ctx, "PIN callback returned %d", r);
 
 	SC_FUNC_RETURN(card->ctx, SC_LOG_DEBUG_VERBOSE, r);
 }

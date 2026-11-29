@@ -74,6 +74,7 @@
 #include "pkcs11/pkcs11-opensc.h"
 #include "pkcs11/pkcs11.h"
 #include "pkcs11_uri.h"
+#include "pkcs11-tool-login-sequence.h"
 #include "util.h"
 
 /* pkcs11-tool uses libopensc routines that do not use an sc_context
@@ -249,7 +250,9 @@ enum {
 	OPT_INFO_FILE,
 	OPT_PUBLIC_KEY_INFO,
 	OPT_URI,
-	OPT_URI_WITH_SLOT_ID
+	OPT_URI_WITH_SLOT_ID,
+	OPT_LOGIN_SEQUENCE,
+	OPT_LOGIN_PROMPT
 };
 
 // clang-format off
@@ -278,6 +281,8 @@ static const struct option options[] = {
 
 	{ "session-rw",		0, NULL,		OPT_SESSION_RW },
 	{ "login",		0, NULL,		'l' },
+	{ "login-sequence", 1, NULL, OPT_LOGIN_SEQUENCE },
+	{ "login-prompt", 1, NULL, OPT_LOGIN_PROMPT },
 	{ "login-type",		1, NULL,		OPT_LOGIN_TYPE },
 	{ "pin",		1, NULL,		'p' },
 	{ "puk",		1, NULL,		OPT_PUK },
@@ -375,6 +380,8 @@ static const char *option_help[] = {
 
 		"Forces to open the PKCS#11 session with CKF_RW_SESSION",
 		"Log into the token first",
+		"Log into a token as one stage of a multi-token sequence (repeatable; use a token label or PKCS#11 URI)",
+		"Set the hidden prompt label for the preceding --login-sequence stage",
 		"Specify login type ('so', 'user', 'context-specific'; default:'user')",
 		"Supply User PIN on the command line (if used in scripts: careful!)",
 		"Supply User PUK on the command line",
@@ -513,6 +520,12 @@ static int opt_public_key_info = 0; /* return pubkey as SPKI DER */
 static struct pkcs11_uri *opt_uri = NULL;
 static int opt_uri_with_slot_id = 0; /* include slot-id in PKCS#11 URI */
 
+static struct pkcs11_tool_login_step login_sequence_steps[PKCS11_TOOL_LOGIN_SEQUENCE_MAX];
+static size_t login_sequence_step_count;
+static struct pkcs11_tool_login_session login_sequence_sessions[PKCS11_TOOL_LOGIN_SEQUENCE_MAX];
+static size_t login_sequence_sessions_opened;
+static int login_sequence_cleanup_registered;
+
 static void *module = NULL;
 static CK_FUNCTION_LIST_3_0_PTR p11 = NULL;
 static CK_SLOT_ID_PTR p11_slots = NULL;
@@ -616,6 +629,9 @@ static void		list_mechs(CK_SLOT_ID);
 static void		list_objects(CK_SESSION_HANDLE);
 static void		list_interfaces(void);
 static int		login(CK_SESSION_HANDLE, int);
+static int prompt_login_secret(void *, const char *, const char *, char **, size_t *);
+static void report_missing_login_token(void *, const char *);
+static void close_login_sequence_at_exit(void);
 static void		init_token(CK_SLOT_ID);
 static void		init_pin(CK_SLOT_ID, CK_SESSION_HANDLE);
 static int		change_pin(CK_SLOT_ID, CK_SESSION_HANDLE);
@@ -835,6 +851,7 @@ int main(int argc, char * argv[])
 #endif
 	int need_session = 0;
 	int opt_login = 0;
+	int do_login_sequence = 0;
 	int do_init_token = 0;
 	int do_init_pin = 0;
 	int do_change_pin = 0;
@@ -978,6 +995,26 @@ int main(int argc, char * argv[])
 		case 'l':
 			need_session |= NEED_SESSION_RO;
 			opt_login = 1;
+			break;
+		case OPT_LOGIN_SEQUENCE:
+			if (login_sequence_step_count >= PKCS11_TOOL_LOGIN_SEQUENCE_MAX) {
+				fprintf(stderr, "Too many --login-sequence stages (maximum %d).\n",
+						PKCS11_TOOL_LOGIN_SEQUENCE_MAX);
+				util_print_usage_and_die(app_name, options, option_help, NULL);
+			}
+			login_sequence_steps[login_sequence_step_count].selector = optarg;
+			login_sequence_steps[login_sequence_step_count].prompt_label = NULL;
+			login_sequence_step_count++;
+			do_login_sequence = 1;
+			break;
+		case OPT_LOGIN_PROMPT:
+			if (!login_sequence_step_count ||
+					login_sequence_steps[login_sequence_step_count - 1].prompt_label) {
+				fprintf(stderr, "--login-prompt must follow one --login-sequence stage and may be used once per stage.\n");
+				util_print_usage_and_die(app_name, options, option_help, NULL);
+			}
+			login_sequence_steps[login_sequence_step_count - 1].prompt_label = optarg;
+			do_login_sequence = 1;
 			break;
 		case 'm':
 			opt_mechanism_used = 1;
@@ -1295,6 +1332,17 @@ int main(int argc, char * argv[])
 	if (action_count == 0)
 		util_print_usage_and_die(app_name, options, option_help, NULL);
 
+	if (do_login_sequence) {
+		if (!login_sequence_step_count || opt_login || opt_pin || opt_so_pin ||
+				opt_puk || opt_new_pin || opt_login_type != -1 || opt_uri ||
+				opt_slot_set || opt_slot_index_set || opt_slot_description ||
+				opt_token_label || do_init_token || do_init_pin || do_change_pin ||
+				do_unlock_pin) {
+			fprintf(stderr, "--login-sequence cannot be combined with another login, PIN, URI, slot selector, or token administration option.\n");
+			util_print_usage_and_die(app_name, options, option_help, NULL);
+		}
+	}
+
 	if (opt_uri) {
 		/* Check that no interfering options were set */
 		if (opt_module || opt_slot_set || opt_slot_index_set || opt_slot_description ||
@@ -1409,7 +1457,39 @@ int main(int argc, char * argv[])
 		goto end;
 	}
 
-	if (opt_uri && !opt_slot_set && (action_count > do_list_slots)) {
+	if (do_login_sequence) {
+		const struct pkcs11_tool_login_api api = {
+			p11->C_GetSlotList, p11->C_GetSlotInfo, p11->C_GetTokenInfo, p11->C_OpenSession,
+			p11->C_Login, p11->C_CloseSession
+		};
+		size_t failed_step = 0;
+		CK_FLAGS flags = CKF_SERIAL_SESSION;
+		if (need_session & NEED_SESSION_RW)
+			flags |= CKF_RW_SESSION;
+		if (atexit(close_login_sequence_at_exit) != 0) {
+			fprintf(stderr, "Unable to register login-sequence session cleanup.\n");
+			err = 1;
+			goto end;
+		}
+		login_sequence_cleanup_registered = 1;
+		rv = pkcs11_tool_login_sequence(&api, prompt_login_secret, NULL,
+				report_missing_login_token, NULL, login_sequence_steps,
+				login_sequence_step_count, flags, login_sequence_sessions,
+				&login_sequence_sessions_opened, &failed_step);
+		if (rv != CKR_OK) {
+			fprintf(stderr, "Login sequence failed at stage %lu: %s (0x%lx). No retry was made.\n",
+					(unsigned long)(failed_step + 1), CKR2Str(rv), (unsigned long)rv);
+			err = 1;
+			goto end;
+		}
+		if (!login_sequence_sessions_opened) {
+			err = 1;
+			goto end;
+		}
+		session = login_sequence_sessions[login_sequence_sessions_opened - 1].session;
+		opt_slot = login_sequence_sessions[login_sequence_sessions_opened - 1].slot;
+		opt_login = 1;
+	} else if (opt_uri && !opt_slot_set && (action_count > do_list_slots)) {
 		if (opt_uri->token_manufacturer || opt_uri->token_model || opt_uri->serial ||
 				opt_uri->slot_description || opt_uri->slot_manufacturer || opt_uri->token_label) {
 			if (!find_slot_by_uri(opt_uri, &opt_slot)) {
@@ -1463,7 +1543,7 @@ int main(int argc, char * argv[])
 	if (do_list_mechs)
 		list_mechs(opt_slot);
 
-	if (do_sign || do_decrypt || do_encrypt || do_unwrap || do_wrap) {
+	if (!do_login_sequence && (do_sign || do_decrypt || do_encrypt || do_unwrap || do_wrap)) {
 		CK_TOKEN_INFO info;
 
 		get_token_info(opt_slot, &info);
@@ -1476,7 +1556,7 @@ int main(int argc, char * argv[])
 	if (do_init_token)
 		init_token(opt_slot);
 
-	if (need_session) {
+	if (need_session && !do_login_sequence) {
 		int flags = CKF_SERIAL_SESSION;
 
 		if (need_session & NEED_SESSION_RW)
@@ -1487,7 +1567,7 @@ int main(int argc, char * argv[])
 			p11_fatal("C_OpenSession", rv);
 	}
 
-	if (opt_login) {
+	if (opt_login && !do_login_sequence) {
 		int r;
 
 		if (opt_login_type == -1)
@@ -1758,6 +1838,18 @@ int main(int argc, char * argv[])
 	}
 
 end:
+	if (do_login_sequence && login_sequence_sessions_opened) {
+		CK_RV close_rv = pkcs11_tool_close_login_sequence(
+				&(const struct pkcs11_tool_login_api){
+					p11->C_GetSlotList, p11->C_GetSlotInfo, p11->C_GetTokenInfo, p11->C_OpenSession,
+					p11->C_Login, p11->C_CloseSession
+				}, login_sequence_sessions, &login_sequence_sessions_opened);
+		if (close_rv != CKR_OK) {
+			p11_warn("C_CloseSession (login sequence)", close_rv);
+			err = 1;
+		}
+		session = CK_INVALID_HANDLE;
+	}
 	if (session != CK_INVALID_HANDLE) {
 		rv = p11->C_CloseSession(session);
 		if (rv != CKR_OK)
@@ -2154,14 +2246,66 @@ static int login(CK_SESSION_HANDLE session, int login_type)
 			&& login_type != CKU_CONTEXT_SPECIFIC)
 		return 1;
 
-	rv = p11->C_Login(session, login_type,
+	rv = pkcs11_tool_login_once(p11->C_Login, session, login_type,
 			(CK_UTF8CHAR *) pin, pin == NULL ? 0 : strlen(pin));
 	if (rv != CKR_OK && rv != CKR_USER_ALREADY_LOGGED_IN)
 		p11_fatal("C_Login", rv);
-	if (pin_allocated)
+	if (pin_allocated) {
+		volatile unsigned char *p = (volatile unsigned char *)pin;
+		size_t wipe_len = pin ? strlen(pin) + 1 : 0;
+		while (wipe_len--)
+			*p++ = 0;
 		free(pin);
+	}
 
 	return 0;
+}
+
+static int
+prompt_login_secret(void *userdata, const char *prompt_label, const char *token_label,
+		char **secret, size_t *secret_len)
+{
+	int rc;
+	(void)userdata;
+	if (!secret || !secret_len)
+		return -1;
+	*secret = NULL;
+	*secret_len = 0;
+	if (prompt_label && prompt_label[0])
+		printf("Enter %s: ", prompt_label);
+	else
+		printf("Enter user credential for token \"%s\": ", token_label ? token_label : "");
+	fflush(stdout);
+	rc = util_getpass(secret, secret_len, stdin);
+	if (rc < 0)
+		return -1;
+	*secret_len = (size_t)rc;
+	return 0;
+}
+
+static void
+report_missing_login_token(void *userdata, const char *selector)
+{
+	(void)userdata;
+	fprintf(stderr, "No token matched login-sequence selector '%s'.\n",
+			selector ? selector : "");
+	fprintf(stderr, "Currently available tokens (refreshed before session cleanup):\n");
+	/* Reuse the normal slot/token formatter so labels, URIs and PIN length
+	 * constraints are reported consistently with --list-slots. */
+	list_slots(1, 1, 1);
+}
+
+static void
+close_login_sequence_at_exit(void)
+{
+	if (login_sequence_cleanup_registered && p11 && login_sequence_sessions_opened) {
+		const struct pkcs11_tool_login_api api = {
+			p11->C_GetSlotList, p11->C_GetSlotInfo, p11->C_GetTokenInfo, p11->C_OpenSession,
+			p11->C_Login, p11->C_CloseSession
+		};
+		(void)pkcs11_tool_close_login_sequence(&api, login_sequence_sessions,
+				&login_sequence_sessions_opened);
+	}
 }
 
 static void init_token(CK_SLOT_ID slot)

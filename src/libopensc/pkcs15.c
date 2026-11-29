@@ -121,7 +121,7 @@ static const struct sc_asn1_entry c_asn1_toki_attrs[C_ASN1_TOKI_ATTRS_SIZE] = {
 	{ "issuerId",       SC_ASN1_UTF8STRING,		SC_ASN1_CTX | 3, SC_ASN1_OPTIONAL, NULL, NULL },
 	{ "holderId",       SC_ASN1_UTF8STRING,		SC_ASN1_CTX | 4, SC_ASN1_OPTIONAL, NULL, NULL },
 	{ "lastUpdate",     SC_ASN1_STRUCT,		SC_ASN1_CONS | SC_ASN1_CTX | 5, SC_ASN1_OPTIONAL, NULL, NULL },
-	{ "preferredLanguage", SC_ASN1_PRINTABLESTRING,	SC_ASN1_TAG_PRINTABLESTRING, SC_ASN1_OPTIONAL, NULL, NULL },
+	{ "preferredLanguage", SC_ASN1_PRINTABLESTRING,	SC_ASN1_TAG_PRINTABLESTRING, SC_ASN1_OPTIONAL | SC_ASN1_ALLOC, NULL, NULL },
 	{ "profileIndication", SC_ASN1_STRUCT,		SC_ASN1_CONS | SC_ASN1_CTX | 6, SC_ASN1_OPTIONAL, NULL, NULL },
 	{ NULL, 0, 0, 0, NULL, NULL }
 };
@@ -138,22 +138,22 @@ static int sc_pkcs15_aux_get_md_guid(struct sc_pkcs15_card *, const struct sc_pk
 		unsigned, unsigned char *, size_t *);
 static void sc_pkcs15_clear_tokeninfo(struct sc_pkcs15_tokeninfo *tokeninfo);
 
-int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
-	sc_pkcs15_tokeninfo_t *ti, const u8 *buf, size_t blen)
+static int sc_pkcs15_parse_tokeninfo_internal(sc_context_t *ctx,
+	sc_pkcs15_tokeninfo_t *ti, const u8 *buf, size_t blen, int safe)
 {
 	int r;
 	size_t ii;
 	u8 serial[128];
 	size_t serial_len = sizeof(serial);
 	u8 mnfid[SC_PKCS15_MAX_LABEL_SIZE];
-	size_t mnfid_len  = sizeof(mnfid) - 1;
+	size_t mnfid_len  = sizeof(mnfid);
 	u8 label[SC_PKCS15_MAX_LABEL_SIZE];
-	size_t label_len = sizeof(label) - 1;
+	size_t label_len = sizeof(label);
 	u8 last_update[32], profile_indication[SC_PKCS15_MAX_LABEL_SIZE];
-	size_t lupdate_len = sizeof(last_update) - 1, pi_len = sizeof(profile_indication) - 1;
+	size_t lupdate_len = sizeof(last_update) - 1, pi_len = sizeof(profile_indication);
 	size_t flags_len   = sizeof(ti->flags);
-	u8 preferred_language[3];
-	size_t lang_length = sizeof(preferred_language);
+	u8 *preferred_language = NULL;
+	size_t lang_length = 0;
 	struct sc_asn1_entry asn1_supported_algorithms[SC_MAX_SUPPORTED_ALGORITHMS + 1],
 			asn1_algo_infos[SC_MAX_SUPPORTED_ALGORITHMS][7],
 			asn1_algo_infos_parameters[SC_MAX_SUPPORTED_ALGORITHMS][3];
@@ -166,6 +166,11 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 	struct sc_asn1_entry asn1_last_update[C_ASN1_LAST_UPDATE_SIZE];
 	struct sc_asn1_entry asn1_profile_indication[C_ASN1_PROFILE_INDICATION_SIZE];
 	struct sc_asn1_entry asn1_toki_attrs[C_ASN1_TOKI_ATTRS_SIZE], asn1_tokeninfo[3], asn1_twlabel[3];
+
+	/* PKCS #15 refers to RFC 1766, which limits subtags but not the
+	 * overall tag length. Bound allocations by the EF(TokenInfo) limit. */
+	if (blen > MAX_FILE_SIZE)
+		return SC_ERROR_BUFFER_TOO_SMALL;
 
 	memset(last_update, 0, sizeof(last_update));
 	memset(label, 0, sizeof(label));
@@ -219,12 +224,14 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 	sc_format_asn1_entry(asn1_toki_attrs + 9, NULL, NULL, 0);
 	sc_format_asn1_entry(asn1_toki_attrs + 10, NULL, NULL, 0);
 	sc_format_asn1_entry(asn1_toki_attrs + 11, asn1_last_update, NULL, 0);
-	sc_format_asn1_entry(asn1_toki_attrs + 12, preferred_language, &lang_length, 0);
+	sc_format_asn1_entry(asn1_toki_attrs + 12, &preferred_language, &lang_length, 0);
 	sc_format_asn1_entry(asn1_toki_attrs + 13, asn1_profile_indication, NULL, 0);
 	sc_format_asn1_entry(asn1_tokeninfo, asn1_toki_attrs, NULL, 0);
 
-	r = sc_asn1_decode(ctx, asn1_tokeninfo, buf, blen, NULL, NULL);
+	r = safe ? sc_asn1_decode_safe(ctx, asn1_tokeninfo, buf, blen, NULL, NULL) :
+		sc_asn1_decode(ctx, asn1_tokeninfo, buf, blen, NULL, NULL);
 	if (r != SC_SUCCESS) {
+		free(preferred_language);
 		/* The decoding could have allocated something we need to free */
 		sc_pkcs15_clear_tokeninfo(ti);
 		LOG_TEST_RET(ctx, r, "ASN.1 parsing of EF(TokenInfo) failed");
@@ -234,9 +241,10 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 		free(ti->serial_number);
 		ti->serial_number = malloc(serial_len * 2 + 1);
 		if (ti->serial_number == NULL)
-			return SC_ERROR_OUT_OF_MEMORY;
+			goto out_of_memory;
 		sc_bin_to_hex(serial, serial_len, ti->serial_number, serial_len * 2 + 1, 0);
-		sc_log(ctx, "TokenInfo.serialNunmber '%s'", ti->serial_number);
+		if (!safe)
+			sc_log(ctx, "TokenInfo.serialNumber '%s'", ti->serial_number);
 	}
 
 	if (ti->manufacturer_id == NULL) {
@@ -245,7 +253,7 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 		else
 			ti->manufacturer_id = strdup("(unknown)");
 		if (ti->manufacturer_id == NULL)
-			return SC_ERROR_OUT_OF_MEMORY;
+			goto out_of_memory;
 	}
 	if (ti->label == NULL) {
 		if (asn1_toki_attrs[3].flags & SC_ASN1_PRESENT ||
@@ -254,24 +262,18 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 		else
 			ti->label = strdup("(unknown)");
 		if (ti->label == NULL)
-			return SC_ERROR_OUT_OF_MEMORY;
+			goto out_of_memory;
 	}
 	if (asn1_toki_attrs[11].flags & SC_ASN1_PRESENT) {
 		if (asn1_last_update[0].flags & SC_ASN1_PRESENT)   {
 			sc_log(ctx, "LastUpdate.generalizedTime present");
 			ti->last_update.gtime = strdup((char *)last_update);
 			if (ti->last_update.gtime == NULL)
-				return SC_ERROR_OUT_OF_MEMORY;
+				goto out_of_memory;
 		}
 		else if (asn1_last_update[1].flags & SC_ASN1_PRESENT)  {
 			sc_log(ctx, "LastUpdate.referencedTime present");
 		}
-	}
-	if (asn1_toki_attrs[12].flags & SC_ASN1_PRESENT) {
-		preferred_language[2] = 0;
-		ti->preferred_language = strdup((char *)preferred_language);
-		if (ti->preferred_language == NULL)
-			return SC_ERROR_OUT_OF_MEMORY;
 	}
 
 	sc_init_oid(&ti->profile_indication.oid);
@@ -283,13 +285,35 @@ int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
 			sc_log(ctx, "ProfileIndication.name present");
 			ti->profile_indication.name = strdup((char *)profile_indication);
 			if (ti->profile_indication.name == NULL)
-				return SC_ERROR_OUT_OF_MEMORY;
+				goto out_of_memory;
 		}
 	}
 
-	sc_log(ctx, "LastUpdate.path '%s'", sc_print_path(&ti->last_update.path));
-	sc_log(ctx, "ProfileIndication.name '%s'",  ti->profile_indication.name);
+	if (!safe) {
+		sc_log(ctx, "LastUpdate.path '%s'", sc_print_path(&ti->last_update.path));
+		sc_log(ctx, "ProfileIndication.name '%s'",  ti->profile_indication.name);
+	}
+	if (preferred_language != NULL) {
+		free(ti->preferred_language);
+		ti->preferred_language = (char *)preferred_language;
+	}
 	return SC_SUCCESS;
+
+out_of_memory:
+	free(preferred_language);
+	return SC_ERROR_OUT_OF_MEMORY;
+}
+
+int sc_pkcs15_parse_tokeninfo(sc_context_t *ctx,
+	sc_pkcs15_tokeninfo_t *ti, const u8 *buf, size_t blen)
+{
+	return sc_pkcs15_parse_tokeninfo_internal(ctx, ti, buf, blen, 0);
+}
+
+int sc_pkcs15_parse_tokeninfo_safe(sc_context_t *ctx,
+	sc_pkcs15_tokeninfo_t *ti, const u8 *buf, size_t blen)
+{
+	return sc_pkcs15_parse_tokeninfo_internal(ctx, ti, buf, blen, 1);
 }
 
 
@@ -983,15 +1007,18 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 	unsigned char *buf = NULL;
 	size_t len;
 	int    err, ok = 0;
+	const char *edo2_stage = "start";
 
 	LOG_FUNC_CALLED(ctx);
 	/* Enumerate apps now */
+	edo2_stage = "enumerate-apps";
 	if (card->app_count < 0) {
 		err = sc_enum_apps(card);
 		if (err != SC_SUCCESS)
 			sc_log(ctx, "unable to enumerate apps: %s", sc_strerror(err));
 	}
 	sc_file_free(p15card->file_app);
+	edo2_stage = "select-application";
 	p15card->file_app = sc_file_new();
 	if (p15card->file_app == NULL) {
 		err = SC_ERROR_OUT_OF_MEMORY;
@@ -1049,6 +1076,7 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 			goto end;
 		}
 		sc_log(ctx, "absolute path to EF(ODF) %s", sc_print_path(&tmppath));
+		edo2_stage = "select-odf";
 		err = sc_select_file(card, &tmppath, &p15card->file_odf);
 	}
 	else {
@@ -1085,6 +1113,7 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 			err = (int)len;
 	}
 	if (err < 0) {
+		edo2_stage = "read-odf";
 		err = sc_read_binary(card, 0, buf, len, 0);
 		if (err < 2) {
 			if (err < 0) {
@@ -1103,6 +1132,7 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 		}
 	}
 
+	edo2_stage = "parse-odf";
 	if (parse_odf(buf, len, p15card)) {
 		err = SC_ERROR_PKCS15_APP_NOT_FOUND;
 		sc_log(ctx, "Unable to parse ODF");
@@ -1112,9 +1142,16 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 	buf = NULL;
 
 	sc_log(ctx, "The following DFs were found:");
-	for (df = p15card->df_list; df; df = df->next)
+	for (df = p15card->df_list; df; df = df->next) {
 		sc_log(ctx, "  DF type %u, path %s, index %u, count %d", df->type,
 				sc_print_path(&df->path), df->path.index, df->path.count);
+		if (card->type == SC_CARD_TYPE_EDO2 && df->path.len >= 2)
+			sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+				"eDO2 PKCS15 ODF DF: type=%u fid=%02X%02X index=%u length=%d path_len=%lu",
+				df->type, df->path.value[df->path.len - 2],
+				df->path.value[df->path.len - 1], df->path.index,
+				df->path.count, (unsigned long)df->path.len);
+	}
 
 	if (p15card->file_tokeninfo == NULL) {
 		sc_format_path("5032", &tmppath);
@@ -1131,6 +1168,7 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 		p15card->file_tokeninfo = NULL;
 	}
 
+	edo2_stage = "select-tokeninfo";
 	err = sc_select_file(card, &tmppath, &p15card->file_tokeninfo);
 	if (err)   {
 		sc_log(ctx, "cannot select EF(TokenInfo) file: %s", sc_strerror(err));
@@ -1159,6 +1197,7 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 			err = (int)len;
 	}
 	if (err < 0) {
+		edo2_stage = "read-tokeninfo";
 		err = sc_read_binary(card, 0, buf, len, 0);
 		if (err <= 2) {
 			if (err < 0)   {
@@ -1178,7 +1217,16 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 	}
 
 	memset(&tokeninfo, 0, sizeof(tokeninfo));
-	err = sc_pkcs15_parse_tokeninfo(ctx, &tokeninfo, buf, (size_t)err);
+	edo2_stage = "parse-tokeninfo";
+	if (card->type == SC_CARD_TYPE_EDO2)
+		sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+			"eDO2 PKCS15 TokenInfo parse begin: length=%d", err);
+	err = card->type == SC_CARD_TYPE_EDO2 ?
+		sc_pkcs15_parse_tokeninfo_safe(ctx, &tokeninfo, buf, (size_t)err) :
+		sc_pkcs15_parse_tokeninfo(ctx, &tokeninfo, buf, (size_t)err);
+	if (card->type == SC_CARD_TYPE_EDO2)
+		sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+			"eDO2 PKCS15 TokenInfo parse end: rc=%d", err);
 	if (err != SC_SUCCESS)   {
 		sc_log(ctx, "cannot parse TokenInfo content: %s", sc_strerror(err));
 		goto end;
@@ -1208,6 +1256,9 @@ sc_pkcs15_bind_internal(struct sc_pkcs15_card *p15card, struct sc_aid *aid)
 
 	ok = 1;
 end:
+	if (!ok && card->type == SC_CARD_TYPE_EDO2)
+		sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+			"eDO2 PKCS15 bind failed: stage=%s rc=%d", edo2_stage, err);
 	if(buf != NULL)
 		free(buf);
 	if (!ok) {
@@ -1444,8 +1495,17 @@ __sc_pkcs15_search_objects(struct sc_pkcs15_card *p15card, unsigned int class_ma
 			r = p15card->ops.parse_df(p15card, df);
 		else
 			r = sc_pkcs15_parse_df(p15card, df);
-		if (r != SC_SUCCESS)
+		if (r != SC_SUCCESS) {
+			/* eDO2 must stop on AODF parse/adaptation errors so authentication
+			 * objects cannot be used with incomplete application context. Its
+			 * post-PACE bootstrap bind may also clear the current DF list; propagate
+			 * before the loop increment can dereference that freed node. Other
+			 * drivers retain the historical best-effort enumeration behavior. */
+			if (p15card->card->type == SC_CARD_TYPE_EDO2
+					&& (p15card->df_list == NULL || df->type == SC_PKCS15_AODF))
+				LOG_FUNC_RETURN(p15card->card->ctx, r);
 			continue;
+		}
 	}
 
 	/* And now loop over all objects */

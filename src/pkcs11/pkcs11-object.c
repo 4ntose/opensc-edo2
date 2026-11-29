@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "sc-pkcs11.h"
+#include "edo2-session.h"
 
 static void sc_find_release(sc_pkcs11_operation_t *operation);
 
@@ -84,7 +85,7 @@ get_object_from_session(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hObject,
 		return rv;
 
 	*object = list_seek(&sess->slot->objects, &hObject);
-	if (!*object)
+	if (!*object || !pkcs11_edo2_object_visible(sess->slot, *object))
 		return CKR_OBJECT_HANDLE_INVALID;
 	*session = sess;
 	return CKR_OK;
@@ -397,6 +398,8 @@ C_FindObjectsInit(CK_SESSION_HANDLE hSession,	/* the session's handle */
 	/* For each object in token do */
 	for (i=0; i<list_size(&slot->objects); i++) {
 		object = (struct sc_pkcs11_object *)list_get_at(&slot->objects, i);
+		if (!pkcs11_edo2_object_visible(slot, object))
+			continue;
 		sc_log(context, "Object with handle 0x%lx", object->handle);
 
 		/* User not logged in and private object? */
@@ -672,6 +675,12 @@ C_SignInit(CK_SESSION_HANDLE hSession,		/* the session's handle */
 	if (rv != CKR_OK) {
 		if (rv == CKR_OBJECT_HANDLE_INVALID)
 			rv = CKR_KEY_HANDLE_INVALID;
+		goto out;
+	}
+	if (pkcs11_edo2_slot(session->slot) &&
+			(session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 ||
+			 !pkcs11_edo2_authenticated(session->slot))) {
+		rv = CKR_USER_NOT_LOGGED_IN;
 		goto out;
 	}
 

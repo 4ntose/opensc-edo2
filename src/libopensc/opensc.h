@@ -372,6 +372,7 @@ struct sc_reader_driver {
 /* reader flags */
 #define SC_READER_CARD_PRESENT		0x00000001
 #define SC_READER_CARD_CHANGED		0x00000002
+#define SC_READER_CARD_GENERATION_CHANGED 0x00000080
 #define SC_READER_CARD_INUSE		0x00000004
 #define SC_READER_CARD_EXCLUSIVE	0x00000008
 #define SC_READER_HAS_WAITING_AREA	0x00000010
@@ -618,6 +619,8 @@ typedef struct sc_card {
 #endif
 
 	unsigned int magic;
+	/* Optional card-driver notification after a successful sc_reset(). */
+	void (*reset_callback)(struct sc_card *);
 } sc_card_t;
 
 struct sc_card_operations {
@@ -1134,7 +1137,9 @@ int sc_disconnect_card(struct sc_card *card);
  *	Otherwise, a positive value is returned, which is a
  *	combination of flags. The flag SC_READER_CARD_PRESENT is
  *	always set. In addition, if the card was exchanged,
- *	the SC_READER_CARD_CHANGED flag is set.
+ *	the SC_READER_CARD_CHANGED flag is set. PC/SC readers may also set
+ *	SC_READER_CARD_GENERATION_CHANGED when an event counter confirms a
+ *	card-generation transition while a card is present in both samples.
  */
 int sc_detect_card_presence(sc_reader_t *reader);
 

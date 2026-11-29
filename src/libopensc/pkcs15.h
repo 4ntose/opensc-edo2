@@ -840,6 +840,9 @@ int sc_pkcs15_encode_dir(struct sc_context *ctx,
 int sc_pkcs15_parse_tokeninfo(struct sc_context *ctx,
 			sc_pkcs15_tokeninfo_t *ti,
 			const u8 *buf, size_t blen);
+int sc_pkcs15_parse_tokeninfo_safe(struct sc_context *ctx,
+			sc_pkcs15_tokeninfo_t *ti,
+			const u8 *buf, size_t blen);
 int sc_pkcs15_encode_tokeninfo(struct sc_context *ctx,
 			sc_pkcs15_tokeninfo_t *ti,
 			u8 **buf, size_t *buflen);

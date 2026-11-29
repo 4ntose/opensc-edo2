@@ -132,19 +132,32 @@ sc_sm_single_transmit(struct sc_card *card, struct sc_apdu *apdu)
 
 	LOG_FUNC_CALLED(ctx);
 	sc_log(ctx, "SM_MODE:%X", card->sm_ctx.sm_mode);
-	if (!card->sm_ctx.ops.get_sm_apdu || !card->sm_ctx.ops.free_sm_apdu)
+	if (!card->sm_ctx.ops.get_sm_apdu || !card->sm_ctx.ops.free_sm_apdu) {
+		if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
 		LOG_FUNC_RETURN(ctx, SC_ERROR_NOT_SUPPORTED);
+	}
 
 	/* get SM encoded APDU */
 	rv = card->sm_ctx.ops.get_sm_apdu(card, apdu, &sm_apdu);
 	if (rv == SC_ERROR_SM_NOT_APPLIED)   {
+		if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED) {
+			/* A fail-closed channel does not permit pre-protected APDUs to
+			 * bypass wrapping, even when their CLA already carries SM bits. */
+			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
+			sc_sm_stop(card);
+			LOG_FUNC_RETURN(ctx, SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+		}
 		/* SM wrap of this APDU is ignored by card driver.
 		 * Send plain APDU to the reader driver */
 		rv = card->reader->ops->transmit(card->reader, apdu);
 		LOG_FUNC_RETURN(ctx, rv);
 	} else {
-		if (rv < 0)
+		if (rv < 0) {
+			if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+				card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
 			sc_sm_stop(card);
+		}
 	}
 	LOG_TEST_RET(ctx, rv, "get SM APDU error");
 
@@ -152,6 +165,8 @@ sc_sm_single_transmit(struct sc_card *card, struct sc_apdu *apdu)
 	rv = sc_check_apdu(card, sm_apdu);
 	if (rv < 0)   {
 		card->sm_ctx.ops.free_sm_apdu(card, apdu, &sm_apdu);
+		if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
 		sc_sm_stop(card);
 		LOG_TEST_RET(ctx, rv, "cannot validate SM encoded APDU");
 	}
@@ -161,14 +176,19 @@ sc_sm_single_transmit(struct sc_card *card, struct sc_apdu *apdu)
 	rv = sc_transmit_apdu(card, sm_apdu);
 	if (rv < 0) {
 		card->sm_ctx.ops.free_sm_apdu(card, apdu, &sm_apdu);
+		if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
 		sc_sm_stop(card);
 		LOG_TEST_RET(ctx, rv, "unable to transmit APDU");
 	}
 
 	/* decode SM answer and free temporary SM related data */
 	rv = card->sm_ctx.ops.free_sm_apdu(card, apdu, &sm_apdu);
-	if (rv < 0)
+	if (rv < 0) {
+		if (card->sm_ctx.sm_flags & SC_SM_FLAGS_FAIL_CLOSED)
+			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAILED;
 		sc_sm_stop(card);
+	}
 
 	LOG_FUNC_RETURN(ctx, rv);
 }

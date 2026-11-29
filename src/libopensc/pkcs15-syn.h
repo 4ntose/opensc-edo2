@@ -58,6 +58,19 @@ int sc_pkcs15emu_starcos_esign_init_ex(sc_pkcs15_card_t *p15card, struct sc_aid 
 int sc_pkcs15emu_skeid_init_ex(sc_pkcs15_card_t *p15card, struct sc_aid *);
 int sc_pkcs15emu_eoi_init_ex(sc_pkcs15_card_t *p15card, struct sc_aid *);
 int sc_pkcs15emu_dtrust_init_ex(sc_pkcs15_card_t *p15card, struct sc_aid *);
+int sc_pkcs15emu_edo2_init_ex(sc_pkcs15_card_t *p15card, struct sc_aid *);
+int sc_pkcs15_edo2_public_cert_after_pace(const struct sc_pkcs15_card *p15card,
+		const struct sc_pkcs15_object *obj);
+int sc_pkcs15_edo2_object_matches_login(const struct sc_pkcs15_card *p15card,
+		const struct sc_pkcs15_id *login_auth_id, const struct sc_pkcs15_object *obj);
+int sc_pkcs15_edo2_normalize_aodf_paths(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_df *df, unsigned int *adapted_count);
+int sc_pkcs15_edo2_normalize_prkdf_paths(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_df *df, unsigned int *adapted_count);
+int sc_pkcs15_edo2_find_identity_auth(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object **pin_obj);
+int sc_pkcs15_edo2_is_identity_auth_key(struct sc_pkcs15_card *p15card,
+		const struct sc_pkcs15_object *key_obj);
 
 struct sc_pkcs15_emulator_handler {
 	const char *name;

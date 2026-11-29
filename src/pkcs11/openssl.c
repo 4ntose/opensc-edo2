@@ -635,6 +635,23 @@ CK_RV sc_pkcs11_verify_data(const CK_BYTE_PTR pubkey, CK_ULONG pubkey_len,
 		sc_log_openssl(context);
 		return CKR_GENERAL_ERROR;
 	}
+	if (EVP_PKEY_base_id(pkey) == EVP_PKEY_EC &&
+			(mech->mechanism == CKM_ECDSA || mech->mechanism == CKM_ECDSA_SHA1 ||
+			 mech->mechanism == CKM_ECDSA_SHA224 || mech->mechanism == CKM_ECDSA_SHA256 ||
+			 mech->mechanism == CKM_ECDSA_SHA384 || mech->mechanism == CKM_ECDSA_SHA512)) {
+		int key_bits = EVP_PKEY_bits(pkey);
+		CK_ULONG expected_len;
+
+		if (key_bits <= 0) {
+			EVP_PKEY_free(pkey);
+			return CKR_KEY_SIZE_RANGE;
+		}
+		expected_len = 2 * (((CK_ULONG)key_bits + 7) / 8);
+		if (signat_len != expected_len) {
+			EVP_PKEY_free(pkey);
+			return CKR_SIGNATURE_LEN_RANGE;
+		}
+	}
 
 	if (md != NULL && (mech->mechanism == CKM_SHA1_RSA_PKCS
 		|| mech->mechanism == CKM_MD5_RSA_PKCS

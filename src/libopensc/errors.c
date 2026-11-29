@@ -48,7 +48,8 @@ const char *sc_strerror(int error)
 		"Unresponsive card (correctly inserted?)",
 		"Reader detached",
 		"Reader reattached",
-		"Reader in use by another application"
+		"Reader in use by another application",
+		"Card reset required before retrying authentication"
 	};
 	const unsigned int rdr_base = -SC_ERROR_READER;
 

@@ -30,6 +30,29 @@
 #include "iso7816.h"
 #include "sm/sm-iso.h"
 
+/* sc_pin_cmd() silences ordinary diagnostics while a CAN is in scope.  Keep
+ * the PACE CardAccess read diagnosable using metadata only: never log response
+ * contents or APDU data. */
+static void
+iso7816_safe_read_diag(struct sc_context *ctx, const char *message,
+		unsigned int cla, unsigned int ins, unsigned int p1,
+		unsigned int p2, size_t le, int result, unsigned int sw1,
+		unsigned int sw2, size_t response_len)
+{
+	int saved_debug;
+
+	if (!ctx)
+		return;
+	saved_debug = ctx->debug;
+	if (saved_debug < SC_LOG_DEBUG_NORMAL)
+		ctx->debug = SC_LOG_DEBUG_NORMAL;
+	sc_log(ctx, "ISO7816 %s: APDU=%02X %02X %02X %02X Le_byte=%02X (Le=%lu) result=%d SW=%02X%02X response_length=%lu",
+		message, cla, ins, p1, p2, le == 256 ? 0 : (unsigned int)le,
+		(unsigned long)le, result,
+		sw1, sw2, (unsigned long)response_len);
+	ctx->debug = saved_debug;
+}
+
 void
 iso7816_fixup_transceive_length(const struct sc_card *card,
 		struct sc_apdu *apdu)
@@ -153,10 +176,21 @@ iso7816_read_binary(struct sc_card *card, unsigned int idx, u8 *buf, size_t coun
 	apdu.resp = buf;
 
 	iso7816_fixup_transceive_length(card, &apdu);
+	iso7816_safe_read_diag(ctx, "READ BINARY started", apdu.cla,
+			apdu.ins, apdu.p1, apdu.p2, apdu.le, SC_SUCCESS,
+			0, 0, 0);
 	r = sc_transmit_apdu(card, &apdu);
-	LOG_TEST_RET(ctx, r, "APDU transmit failed");
+	if (r < 0) {
+		iso7816_safe_read_diag(ctx, "READ BINARY transmit failed",
+				apdu.cla, apdu.ins, apdu.p1, apdu.p2, apdu.le,
+				r, apdu.sw1, apdu.sw2, apdu.resplen);
+		LOG_TEST_RET(ctx, r, "APDU transmit failed");
+	}
 
 	r = sc_check_sw(card, apdu.sw1, apdu.sw2);
+	iso7816_safe_read_diag(ctx, "READ BINARY response", apdu.cla,
+			apdu.ins, apdu.p1, apdu.p2, apdu.le, r,
+			apdu.sw1, apdu.sw2, apdu.resplen);
 	if (r == SC_ERROR_FILE_END_REACHED || r == SC_ERROR_INCORRECT_PARAMETERS)
 		LOG_FUNC_RETURN(ctx, (int)apdu.resplen);
 	LOG_TEST_RET(ctx, r, "Check SW error");
@@ -1509,6 +1543,9 @@ int iso7816_read_binary_sfid(sc_card_t *card, unsigned char sfid,
 		r = SC_ERROR_INVALID_ARGUMENTS;
 		goto err;
 	}
+	iso7816_safe_read_diag(card->ctx, "EF by SFI read started",
+			0, ISO_READ_BINARY, ISO_P1_FLAG_SFID | sfid, 0,
+			card->max_recv_size, SC_SUCCESS, 0, 0, 0);
 	*ef_len = 0;
 
 	read = card->max_recv_size;
@@ -1524,10 +1561,21 @@ int iso7816_read_binary_sfid(sc_card_t *card, unsigned char sfid,
 	apdu.resplen = read;
 	apdu.le = read;
 
+	iso7816_safe_read_diag(card->ctx, "READ BINARY by SFI started",
+			apdu.cla, apdu.ins, apdu.p1, apdu.p2, apdu.le,
+			SC_SUCCESS, 0, 0, 0);
 	r = sc_transmit_apdu(card, &apdu);
-	if (r < 0)
+	if (r < 0) {
+		iso7816_safe_read_diag(card->ctx,
+				"READ BINARY by SFI transmit failed", apdu.cla,
+				apdu.ins, apdu.p1, apdu.p2, apdu.le, r,
+				apdu.sw1, apdu.sw2, apdu.resplen);
 		goto err;
+	}
 	r = sc_check_sw(card, apdu.sw1, apdu.sw2);
+	iso7816_safe_read_diag(card->ctx, "READ BINARY by SFI response",
+			apdu.cla, apdu.ins, apdu.p1, apdu.p2, apdu.le, r,
+			apdu.sw1, apdu.sw2, apdu.resplen);
 	if (r < 0 && r != SC_ERROR_FILE_END_REACHED)
 		goto err;
 	/* emulate the behaviour of iso7816_read_binary */

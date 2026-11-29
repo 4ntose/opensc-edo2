@@ -96,6 +96,14 @@ sc_do_log_noframe
 sc_do_log_openssl
 _sc_debug
 _sc_debug_hex
+sc_edo2_end_pace
+sc_edo2_pace_generation
+sc_edo2_auto_pace_from_config
+sc_edo2_auto_pace_from_config_after_app
+sc_edo2_clear_pin1_authentication
+sc_edo2_pace_is_established
+sc_edo2_set_pin1_reference
+sc_edo2_pin1_is_authenticated
 sc_enum_apps
 sc_encrypt_sym
 sc_encode_oid
@@ -168,6 +176,10 @@ sc_pkcs15_decode_pubkey_gostr3410
 sc_pkcs15_decode_pukdf_entry
 sc_pkcs15_decode_skdf_entry
 sc_pkcs15_derive
+sc_pkcs15_edo2_object_matches_login
+sc_pkcs15_edo2_public_cert_after_pace
+sc_pkcs15_edo2_find_identity_auth
+sc_pkcs15_edo2_is_identity_auth_key
 sc_pkcs15_encode_aodf_entry
 sc_pkcs15_encode_cdf_entry
 sc_pkcs15_encode_df
@@ -218,6 +230,7 @@ sc_pkcs15_free_pubkey
 sc_pkcs15_free_pubkey_info
 sc_pkcs15_free_tokeninfo
 sc_pkcs15_free_skey_info
+sc_pkcs15_get_bitstring_extension
 sc_pkcs15_get_application_by_type
 sc_pkcs15_get_name_from_dn
 sc_pkcs15_get_object_guid
@@ -231,6 +244,7 @@ sc_pkcs15_is_emulation_only
 sc_pkcs15_make_absolute_path
 sc_pkcs15_parse_df
 sc_pkcs15_parse_tokeninfo
+sc_pkcs15_parse_tokeninfo_safe
 sc_pkcs15_parse_unusedspace
 sc_pkcs15_pincache_clear
 sc_pkcs15_print_id

@@ -297,6 +297,9 @@ app <replaceable>application</replaceable> {
 									<literal>edo</literal>: See <xref linkend="edo"/>
 							</para></listitem>
 							<listitem><para>
+									<literal>edo2</literal>: See <xref linkend="edo2"/>
+							</para></listitem>
+							<listitem><para>
 									<literal>eoi</literal>: See <xref linkend="eoi"/>
 							</para></listitem>
 							<listitem><para>
@@ -823,6 +826,40 @@ app <replaceable>application</replaceable> {
 							It might be overwritten by <literal>EDO_CAN</literal>
 							environment variable. Currently, it is not
 							possible to set it in any other way.
+					</para></listitem>
+				</varlistentry>
+			</variablelist>
+		</refsect2>
+
+		<refsect2 id="edo2">
+			<title>Configuration Options for Polish eID Card (e-Dowod 2.1)</title>
+			<variablelist>
+				<varlistentry>
+					<term><option>can = <replaceable>six-digit-string</replaceable>;</option></term>
+					<listitem><para>
+						Optionally establish PACE automatically during initial PKCS#11
+						token discovery. The value must contain exactly six decimal
+						digits. Quote it so leading zeroes are preserved. The CAN is
+						stored in plaintext in the configuration file; use a private
+						per-user file with permissions <literal>0600</literal>. Select a
+						per-user file with the standard <envar>OPENSC_CONF</envar>
+						environment variable when needed; that variable contains only the
+						configuration path, never the CAN. OpenSC
+						never logs the configured value. PIN1 is not submitted or
+						authenticated by this option.
+					</para></listitem>
+				</varlistentry>
+				<varlistentry>
+					<term><option>reader = <replaceable>reader-name</replaceable>;</option></term>
+					<listitem><para>
+						Required together with <option>can</option>. Automatic PACE is
+						attempted only when the reader name exactly matches this value.
+						A CAN without a matching reader selector does not trigger an
+						attempt. OpenSC makes at most one automatic attempt per reader
+						and process; a failed attempt is not retried by polling or
+						transport reset. After successful PACE, OpenSC publishes the
+						PIN1 token without logging PIN1 in. Without a configured CAN,
+						the existing manual CAN/PACE flow is unchanged.
 					</para></listitem>
 				</varlistentry>
 			</variablelist>

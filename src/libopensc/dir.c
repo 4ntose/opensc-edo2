@@ -28,6 +28,7 @@
 
 #include "internal.h"
 #include "asn1.h"
+#include "cards.h"
 
 struct app_entry {
 	const u8 *aid;
@@ -78,6 +79,11 @@ parse_dir_record(sc_card_t *card, u8 ** buf, size_t *buflen, int rec_nr)
 	memset(label, 0, sizeof(label));
 	sc_copy_asn1_entry(c_asn1_dirrecord, asn1_dirrecord);
 	sc_copy_asn1_entry(c_asn1_dir, asn1_dir);
+	/* The observed eDO2 EF.DIR uses tag 61 for the first application
+	 * template and tag 62 for the second. Keep every other card on OpenSC's
+	 * established tag-61 parser. */
+	if (card->type == SC_CARD_TYPE_EDO2 && *buflen > 0 && (*buf)[0] == 0x62)
+		asn1_dir[0].tag = SC_ASN1_APP | 2 | SC_ASN1_CONS;
 	sc_format_asn1_entry(asn1_dir + 0, asn1_dirrecord, NULL, 0);
 	sc_format_asn1_entry(asn1_dirrecord + 0, aid.value, &aid.len, 0);
 	sc_format_asn1_entry(asn1_dirrecord + 1, label, &label_len, 0);
@@ -119,7 +125,10 @@ parse_dir_record(sc_card_t *card, u8 ** buf, size_t *buflen, int rec_nr)
 	else
 		app->label = NULL;
 
-	if (asn1_dirrecord[2].flags & SC_ASN1_PRESENT && path_len > 0) {
+	if (asn1_dirrecord[2].flags & SC_ASN1_PRESENT && path_len > 0
+			&& !(card->type == SC_CARD_TYPE_EDO2
+				&& path_len == aid.len
+				&& memcmp(path, aid.value, aid.len) == 0)) {
 		/* application path present: ignore AID */
 		if (path_len > SC_MAX_PATH_SIZE) {
 			free(app->label);
@@ -131,7 +140,8 @@ parse_dir_record(sc_card_t *card, u8 ** buf, size_t *buflen, int rec_nr)
 		app->path.type = SC_PATH_TYPE_PATH;
 	}
 	else {
-		/* application path not present: use AID as application path */
+		/* eDO2 uses tag 51 to repeat its AID. Treat that exact form like
+		 * an absent path; other cards retain the standard path semantics. */
 		memcpy(app->path.value, aid.value, aid.len);
 		app->path.len = aid.len;
 		app->path.type = SC_PATH_TYPE_DF_NAME;
@@ -191,6 +201,11 @@ int sc_enum_apps(sc_card_t *card)
 		u8 *buf = NULL, *p;
 		size_t bufsize;
 
+		if (file_size == 0 && card->type == SC_CARD_TYPE_EDO2) {
+			/* eDO2 returns no FCI for EF.DIR. Read a bounded amount;
+			 * sc_read_binary() stops when the card signals EOF. */
+			file_size = 4096;
+		}
 		if (file_size == 0)
 			LOG_FUNC_RETURN(ctx, 0);
 		if (file_size > MAX_FILE_SIZE)

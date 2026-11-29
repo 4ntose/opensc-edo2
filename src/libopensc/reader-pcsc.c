@@ -40,6 +40,7 @@
 #include "internal.h"
 #include "internal-winscard.h"
 #include "card-sc-hsm.h"
+#include "pcsc-event-counter.h"
 
 #include "pace.h"
 
@@ -140,6 +141,7 @@ struct pcsc_private_data {
 	struct pcsc_global_private_data *gpriv;
 	SCARDHANDLE pcsc_card;
 	SCARD_READERSTATE reader_state;
+	struct sc_pcsc_event_counter_state event_counter;
 	DWORD verify_ioctl;
 	DWORD verify_ioctl_start;
 	DWORD verify_ioctl_finish;
@@ -376,6 +378,7 @@ static int refresh_attributes(sc_reader_t *reader)
 		return SC_ERROR_NOT_ALLOWED;
 
 	if (priv->reader_state.szReader == NULL || reader->flags & SC_READER_REMOVED) {
+		sc_pcsc_event_counter_invalidate(&priv->event_counter);
 		priv->reader_state.szReader = reader->name;
 		priv->reader_state.dwCurrentState = SCARD_STATE_UNAWARE;
 		priv->reader_state.dwEventState = SCARD_STATE_UNAWARE;
@@ -394,6 +397,14 @@ static int refresh_attributes(sc_reader_t *reader)
 			if (priv->reader_state.dwEventState & SCARD_STATE_PRESENT) {
 				reader->flags |= SC_READER_CARD_PRESENT;
 			}
+			sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+				"PC/SC lifecycle: status=timeout previous_present=%u current_present=%u "
+				"previous_event_counter=%u current_event_counter=%u reader_flags=0x%lx",
+				!!(priv->reader_state.dwCurrentState & SCARD_STATE_PRESENT),
+				!!(priv->reader_state.dwEventState & SCARD_STATE_PRESENT),
+				(unsigned int)(priv->reader_state.dwCurrentState >> 16),
+				(unsigned int)(priv->reader_state.dwEventState >> 16),
+				reader->flags);
 
 			/* Timeout should denote no change from previous recorded state,
 			 * but check if the card handle is valid */
@@ -403,8 +414,18 @@ static int refresh_attributes(sc_reader_t *reader)
 				/* When reader is removed between two subsequent calls to refresh_attributes,
 				 * SCardGetStatusChange does not notice the change, test the card handle with SCardStatus */
 				rv = priv->gpriv->SCardStatus(priv->pcsc_card, NULL, &readers_len, &cstate, &prot, atr, &atr_len);
-				if (rv != (LONG)SCARD_S_SUCCESS)
+				if (rv != (LONG)SCARD_S_SUCCESS) {
+					sc_pcsc_event_counter_invalidate(&priv->event_counter);
 					reader->flags |= SC_READER_CARD_CHANGED;
+				} else if ((reader->flags & SC_READER_CARD_PRESENT) &&
+						(cstate & SCARD_PRESENT) &&
+						sc_pcsc_event_counter_update(&priv->event_counter, 1, 1,
+							(unsigned int)(cstate >> 16))) {
+					reader->flags |= SC_READER_CARD_CHANGED |
+						SC_READER_CARD_GENERATION_CHANGED;
+					sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+						"PC/SC lifecycle: generation=counter-change-on-status-timeout");
+				}
 				/* If this happens, card must be reconnected, otherwise SCardGetStatusChange() will still return timeout
 				 * and card handle will be invalid. */
 			}
@@ -418,6 +439,7 @@ static int refresh_attributes(sc_reader_t *reader)
 				|| rv == (LONG)SCARD_E_NO_READERS_AVAILABLE
 #endif
 				|| rv == (LONG)SCARD_E_SERVICE_STOPPED) {
+			sc_pcsc_event_counter_invalidate(&priv->event_counter);
 			/* Set flag when state changes */
 			if (reader->flags & SC_READER_REMOVED) {
 				reader->flags &= ~SC_READER_CARD_CHANGED;
@@ -427,14 +449,26 @@ static int refresh_attributes(sc_reader_t *reader)
 			reader->flags &= ~SC_READER_CARD_PRESENT;
 			reader->flags |= SC_READER_REMOVED;
 			priv->gpriv->removed_reader = reader;
- 			SC_FUNC_RETURN(reader->ctx, SC_LOG_DEBUG_VERBOSE, SC_SUCCESS);
+			sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+				"PC/SC lifecycle: status=reader-unavailable; card absence is not inferred from event counter");
+			SC_FUNC_RETURN(reader->ctx, SC_LOG_DEBUG_VERBOSE, SC_ERROR_READER_DETACHED);
  		}
 
+		sc_pcsc_event_counter_invalidate(&priv->event_counter);
 		PCSC_TRACE(reader, "SCardGetStatusChange failed", rv);
 		return pcsc_to_opensc_error(rv);
 	}
 	state = priv->reader_state.dwEventState;
 	prev_state = priv->reader_state.dwCurrentState;
+	sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+		"PC/SC lifecycle: status=sample previous_present=%u current_present=%u "
+		"current_empty=%u changed=%u previous_event_counter=%u current_event_counter=%u",
+		!!(prev_state & SCARD_STATE_PRESENT),
+		!!(state & SCARD_STATE_PRESENT),
+		!!(state & SCARD_STATE_EMPTY),
+		!!(state & SCARD_STATE_CHANGED),
+		(unsigned int)(prev_state >> 16),
+		(unsigned int)(state >> 16));
 
 	sc_log(reader->ctx, "current  state: 0x%08X", (unsigned int)state);
 	sc_log(reader->ctx, "previous state: 0x%08X", (unsigned int)prev_state);
@@ -445,8 +479,22 @@ static int refresh_attributes(sc_reader_t *reader)
 		 * XXX: We'll hit it again, as no readers are removed currently.
 		 */
 		reader->flags &= ~(SC_READER_CARD_PRESENT);
+		sc_pcsc_event_counter_invalidate(&priv->event_counter);
 		sc_log(reader->ctx, "Reader unknown: %s", sc_strerror(SC_ERROR_READER_DETACHED));
-		SC_FUNC_RETURN(reader->ctx, SC_LOG_DEBUG_VERBOSE, SC_SUCCESS);
+		SC_FUNC_RETURN(reader->ctx, SC_LOG_DEBUG_VERBOSE, SC_ERROR_READER_DETACHED);
+	}
+	if (state & SCARD_STATE_UNAVAILABLE) {
+		sc_pcsc_event_counter_invalidate(&priv->event_counter);
+		reader->flags &= ~SC_READER_CARD_PRESENT;
+		sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+			"PC/SC lifecycle: status=unavailable; event-counter baseline invalidated");
+		SC_FUNC_RETURN(reader->ctx, SC_LOG_DEBUG_VERBOSE, SC_ERROR_READER_DETACHED);
+	}
+	if (sc_pcsc_event_counter_update(&priv->event_counter, 1,
+			!!(state & SCARD_STATE_PRESENT), (unsigned int)(state >> 16))) {
+		reader->flags |= SC_READER_CARD_GENERATION_CHANGED;
+		sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
+			"PC/SC lifecycle: generation=confirmed event-counter transition");
 	}
 
 	reader->flags &= ~(SC_READER_CARD_CHANGED | SC_READER_CARD_INUSE | SC_READER_CARD_EXCLUSIVE);
@@ -1755,16 +1803,30 @@ static int pcsc_wait_for_event(sc_context_t *ctx, unsigned int event_mask, sc_re
 					r = SC_ERROR_EVENT_TIMEOUT;
 				} else {
 					sc_reader_t *reader = sc_ctx_get_reader_by_name(ctx, rsp->szReader);
+					unsigned int card_event = 0;
 
 					if ((state & SCARD_STATE_PRESENT) && !(prev_state & SCARD_STATE_PRESENT)) {
 						sc_log(ctx, "card inserted event");
 						*event |= SC_EVENT_CARD_INSERTED;
+						card_event |= SC_EVENT_CARD_INSERTED;
 					}
 
 					if ((prev_state & SCARD_STATE_PRESENT) && !(state & SCARD_STATE_PRESENT)) {
 						sc_log(ctx, "card removed event");
 						*event |= SC_EVENT_CARD_REMOVED;
+						card_event |= SC_EVENT_CARD_REMOVED;
 					}
+
+					sc_debug(ctx, SC_LOG_DEBUG_NORMAL,
+						"PC/SC wait lifecycle: previous_present=%u current_present=%u "
+						"current_empty=%u changed=%u previous_event_counter=%u "
+						"current_event_counter=%u classified_card_event=0x%x",
+						!!(prev_state & SCARD_STATE_PRESENT),
+						!!(state & SCARD_STATE_PRESENT),
+						!!(state & SCARD_STATE_EMPTY),
+						!!(state & SCARD_STATE_CHANGED),
+						(unsigned int)(prev_state >> 16),
+						(unsigned int)(state >> 16), card_event);
 
 					if ((state & SCARD_STATE_UNKNOWN) && !(prev_state & SCARD_STATE_UNKNOWN)) {
 						sc_log(ctx, "reader detached event");
@@ -2315,17 +2377,29 @@ static int transform_pace_input(struct establish_pace_channel_input *pace_input,
 		u8 *sbuf, size_t *scount)
 {
 	u8 *p = sbuf;
+	size_t input_length;
 	uint16_t lengthInputData, lengthCertificateDescription;
 	uint8_t lengthCHAT, lengthPIN;
 
 	if (!pace_input || !sbuf || !scount)
 		return SC_ERROR_INVALID_ARGUMENTS;
 
-	lengthInputData = 5 + pace_input->pin_length + pace_input->chat_length
-		+ pace_input->certificate_description_length;
+	if ((pace_input->pin_length && !pace_input->pin)
+			|| (pace_input->chat_length && !pace_input->chat)
+			|| (pace_input->certificate_description_length
+				&& !pace_input->certificate_description)
+			|| pace_input->pin_length > 0xff
+			|| pace_input->chat_length > 0xff
+			|| pace_input->certificate_description_length > 0xffff)
+		return SC_ERROR_INVALID_ARGUMENTS;
 
-	if ((unsigned)(lengthInputData + 3) > *scount)
+	input_length = 5 + pace_input->pin_length + pace_input->chat_length
+		+ pace_input->certificate_description_length;
+	if (input_length > 0xffff || *scount < 3
+			|| input_length > *scount - 3)
 		return SC_ERROR_OUT_OF_MEMORY;
+	lengthInputData = (uint16_t) input_length;
+
 
 	/* idxFunction */
 	*(p++) = PACE_FUNCTION_EstablishPACEChannel;
@@ -2340,7 +2414,8 @@ static int transform_pace_input(struct establish_pace_channel_input *pace_input,
 	lengthCHAT = pace_input->chat_length;
 	*(p++) = lengthCHAT;
 	/* CHAT */
-	memcpy(p, pace_input->chat, lengthCHAT);
+	if (lengthCHAT)
+		memcpy(p, pace_input->chat, lengthCHAT);
 	p += lengthCHAT;
 
 	/* length PIN */
@@ -2348,7 +2423,8 @@ static int transform_pace_input(struct establish_pace_channel_input *pace_input,
 	*(p++) = lengthPIN;
 
 	/* PIN */
-	memcpy(p, pace_input->pin, lengthPIN);
+	if (lengthPIN)
+		memcpy(p, pace_input->pin, lengthPIN);
 	p += lengthPIN;
 
 	/* lengthCertificateDescription */
@@ -2358,8 +2434,9 @@ static int transform_pace_input(struct establish_pace_channel_input *pace_input,
 	p += sizeof lengthCertificateDescription;
 
 	/* certificate description */
-	memcpy(p, pace_input->certificate_description,
-			lengthCertificateDescription);
+	if (lengthCertificateDescription)
+		memcpy(p, pace_input->certificate_description,
+				lengthCertificateDescription);
 
 	*scount = lengthInputData + 3;
 

@@ -675,6 +675,8 @@ sc_pkcs11_verif_init(struct sc_pkcs11_session *session, CK_MECHANISM_PTR pMechan
 	struct sc_pkcs11_card *p11card;
 	sc_pkcs11_operation_t *operation;
 	sc_pkcs11_mechanism_type_t *mt;
+	CK_BBOOL can_verify = CK_FALSE;
+	CK_ATTRIBUTE verify_attr = { CKA_VERIFY, &can_verify, sizeof(can_verify) };
 	CK_RV rv;
 
 	if (!session || !session->slot
@@ -690,6 +692,16 @@ sc_pkcs11_verif_init(struct sc_pkcs11_session *session, CK_MECHANISM_PTR pMechan
 	rv = _validate_key_type(mt, key_type);
 	if (rv != CKR_OK)
 		LOG_FUNC_RETURN(context, (int) rv);
+
+	/* eDO2 software verification is constrained by its public certificate's
+	 * Key Usage and PKCS#15 usage metadata. Do not affect other card drivers. */
+	if (p11card->card && p11card->card->type == SC_CARD_TYPE_EDO2 && key_type == CKK_EC) {
+		rv = key->ops->get_attribute(session, key, &verify_attr);
+		if (rv != CKR_OK)
+			LOG_FUNC_RETURN(context, (int) rv);
+		if (can_verify != CK_TRUE)
+			LOG_FUNC_RETURN(context, CKR_KEY_FUNCTION_NOT_PERMITTED);
+	}
 
 	rv = session_start_operation(session, SC_PKCS11_OPERATION_VERIFY, mt, &operation);
 	if (rv != CKR_OK)
@@ -1699,12 +1711,14 @@ sc_pkcs11_new_fw_mechanism(CK_MECHANISM_TYPE mech,
 		mt->sign_update = sc_pkcs11_signature_update;
 		mt->sign_final = sc_pkcs11_signature_final;
 		mt->sign_size = sc_pkcs11_signature_size;
+	}
 #ifdef ENABLE_OPENSSL
+	if (pInfo->flags & CKF_VERIFY) {
 		mt->verif_init = sc_pkcs11_verify_init;
 		mt->verif_update = sc_pkcs11_verify_update;
 		mt->verif_final = sc_pkcs11_verify_final;
-#endif
 	}
+#endif
 	if (pInfo->flags & CKF_WRAP) {
 		mt->wrap = sc_pkcs11_wrap_operation;
 	}
@@ -1739,6 +1753,56 @@ void sc_pkcs11_free_mechanism(sc_pkcs11_mechanism_type_t **mt)
 	free(*mt);
 	*mt = NULL;
 }
+
+#ifdef ENABLE_OPENSSL
+/* eDO2 exposes P-384 EC keys. Verification is software-backed; signing uses
+ * the card's ECDSA operation and is PIN1/SM-gated in PKCS#15/card paths. */
+CK_RV
+sc_pkcs11_register_edo2_ecdsa_mechanisms(struct sc_pkcs11_card *p11card)
+{
+	static const CK_MECHANISM_TYPE mechanisms[] = {
+		CKM_ECDSA
+	};
+	static const struct {
+		CK_MECHANISM_TYPE signature;
+		CK_MECHANISM_TYPE digest;
+	} hash_mechanisms[] = {
+		{ CKM_ECDSA_SHA256, CKM_SHA256 },
+		{ CKM_ECDSA_SHA384, CKM_SHA384 }
+	};
+	CK_MECHANISM_INFO info = {
+		.flags = CKF_SIGN | CKF_VERIFY | CKF_HW | CKF_EC_NAMEDCURVE,
+		.ulMinKeySize = 384,
+		.ulMaxKeySize = 384
+	};
+	sc_pkcs11_mechanism_type_t *mt = NULL;
+	CK_RV rv = CKR_OK;
+	size_t i;
+
+	if (!p11card || !p11card->card)
+		return CKR_ARGUMENTS_BAD;
+	for (i = 0; i < sizeof(mechanisms) / sizeof(mechanisms[0]); i++) {
+		mt = sc_pkcs11_new_fw_mechanism(mechanisms[i], &info, CKK_EC,
+				NULL, NULL, NULL);
+		if (!mt)
+			return CKR_HOST_MEMORY;
+		rv = sc_pkcs11_register_mechanism(p11card, mt, NULL);
+		sc_pkcs11_free_mechanism(&mt);
+		if (rv != CKR_OK)
+			return rv;
+	}
+	mt = sc_pkcs11_find_mechanism(p11card, CKM_ECDSA, CKF_SIGN | CKF_VERIFY);
+	if (!mt)
+		return CKR_MECHANISM_INVALID;
+	for (i = 0; i < sizeof(hash_mechanisms) / sizeof(hash_mechanisms[0]); i++) {
+		rv = sc_pkcs11_register_sign_and_hash_mechanism(p11card,
+			hash_mechanisms[i].signature, hash_mechanisms[i].digest, mt);
+		if (rv != CKR_OK)
+			return rv;
+	}
+	return CKR_OK;
+}
+#endif
 
 /*
  * Register generic mechanisms

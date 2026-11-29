@@ -31,8 +31,22 @@
 #endif
 
 #include "internal.h"
+#include "card-edo2.h"
 #include "pkcs15.h"
 #include "pkcs11/pkcs11.h"
+
+/* Emit only redacted operation metadata for the experimental eDO2 signing
+ * path.  PIN input and cryptographic/APDU payload logging stay suppressed by
+ * the caller; the temporary level is used only for these constant markers. */
+#define EDO2_SIGN_DIAG(card, ...) do { \
+	if ((card) && (card)->type == SC_CARD_TYPE_EDO2) { \
+		int saved_debug = (card)->ctx->debug; \
+		if (saved_debug < SC_LOG_DEBUG_NORMAL) \
+			(card)->ctx->debug = SC_LOG_DEBUG_NORMAL; \
+		sc_log((card)->ctx, __VA_ARGS__); \
+		(card)->ctx->debug = saved_debug; \
+	} \
+} while (0)
 
 static int sec_env_add_param(sc_security_env_t* se, const sc_sec_env_param_t* p)
 {
@@ -81,11 +95,17 @@ static int select_key_file(struct sc_pkcs15_card *p15card,
 	sc_context_t *ctx = p15card->card->ctx;
 	sc_path_t orig_path;
 	sc_path_t path, file_id;
+	const char *route;
 	int r;
 
 	LOG_FUNC_CALLED(ctx);
 
 	LOG_TEST_RET(ctx, get_file_path(key, &orig_path), "Could not get key file path.");
+	EDO2_SIGN_DIAG(p15card->card,
+		"eDO2 PKCS15 key-select source type=%u path_len=%lu aid_len=%lu index=%lu count=%ld",
+		(unsigned)orig_path.type, (unsigned long)orig_path.len,
+		(unsigned long)orig_path.aid.len, (unsigned long)orig_path.index,
+		(long)orig_path.count);
 	memset(&path, 0, sizeof(sc_path_t));
 	memset(&file_id, 0, sizeof(sc_path_t));
 
@@ -95,10 +115,12 @@ static int select_key_file(struct sc_pkcs15_card *p15card,
 	 * in that case we always assume an absolute path */
 	if (!orig_path.len && orig_path.aid.len) {
 		/* Private key is a SDO allocated in application DF */
+		route = "application-sdo";
 		path = orig_path;
 	}
 	else if (orig_path.len == 2 && p15card->file_app != NULL) {
 		/* Path is relative to app. DF */
+		route = "relative-to-application";
 		path = p15card->file_app->path;
 		file_id = orig_path;
 		sc_append_path(&path, &file_id);
@@ -106,6 +128,7 @@ static int select_key_file(struct sc_pkcs15_card *p15card,
 		senv->flags |= SC_SEC_ENV_FILE_REF_PRESENT;
 	}
 	else if (orig_path.len > 2) {
+		route = "absolute-file-path";
 		path = orig_path;
 		memcpy(file_id.value, orig_path.value + orig_path.len - 2, 2);
 		file_id.len = 2;
@@ -114,10 +137,29 @@ static int select_key_file(struct sc_pkcs15_card *p15card,
 		senv->flags |= SC_SEC_ENV_FILE_REF_PRESENT;
 	}
 	else {
+		EDO2_SIGN_DIAG(p15card->card,
+			"eDO2 PKCS15 key-select route=invalid-path result=%d",
+			SC_ERROR_INVALID_ARGUMENTS);
 		LOG_TEST_RET(ctx, SC_ERROR_INVALID_ARGUMENTS, "invalid private key path");
 	}
 
-	r = sc_select_file(p15card->card, &path, NULL);
+	EDO2_SIGN_DIAG(p15card->card,
+		"eDO2 PKCS15 key-select route=%s type=%u path_len=%lu aid_len=%lu file_ref_len=%lu",
+		route, (unsigned)path.type, (unsigned long)path.len,
+		(unsigned long)path.aid.len, (unsigned long)file_id.len);
+	if (p15card->card->type == SC_CARD_TYPE_EDO2 &&
+			!orig_path.len && orig_path.aid.len) {
+		/* AID-only PKCS#15 Paths represent application SDOs. The driver
+		 * remembers successful AID selection only for this card handle and
+		 * current PACE generation. VERIFY does not select another DF, so a
+		 * redundant SELECT can be omitted only when that exact AID is still
+		 * confirmed selected. */
+		r = sc_edo2_select_sdo_application_if_needed(p15card->card, &path);
+	} else {
+		r = sc_select_file(p15card->card, &path, NULL);
+	}
+	EDO2_SIGN_DIAG(p15card->card,
+		"eDO2 PKCS15 key-select SELECT result=%d", r);
 	LOG_TEST_RET(ctx, r, "sc_select_file() failed");
 
 	LOG_FUNC_RETURN(ctx, SC_SUCCESS);
@@ -141,22 +183,42 @@ static int use_key(struct sc_pkcs15_card *p15card,
 
 	do {
 		if (path.len != 0 || path.aid.len != 0) {
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=key-path-select begin path_len=%lu aid_len=%lu",
+				(unsigned long)path.len, (unsigned long)path.aid.len);
 			r = select_key_file(p15card, obj, senv);
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=key-path-select end result=%d", r);
 			if (r < 0) {
 				sc_log(p15card->card->ctx,
 						"Unable to select private key file");
 			}
 		}
-		if (r == SC_SUCCESS)
+		if (r == SC_SUCCESS) {
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=set-security-environment begin");
 			r = sc_set_security_env(p15card->card, senv, 0);
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=set-security-environment end result=%d", r);
+		}
 
-		if (r == SC_SUCCESS)
+		if (r == SC_SUCCESS) {
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=card-operation begin input_len=%lu output_capacity=%lu",
+				(unsigned long)inlen, (unsigned long)outlen);
 			r = card_command(p15card->card, in, inlen, out, outlen);
+			EDO2_SIGN_DIAG(p15card->card,
+				"eDO2 PKCS15 sign stage=card-operation end result=%d", r);
+		}
 
 		if (revalidated_cached_pin)
 			/* only re-validate once */
 			break;
-		if (r == SC_ERROR_SECURITY_STATUS_NOT_SATISFIED) {
+		/* eDO2 authentication is explicitly session/generation bound. A failed
+		 * signing command must not trigger hidden PIN1 revalidation or a second
+		 * VERIFY exchange from this generic recovery path. */
+		if (r == SC_ERROR_SECURITY_STATUS_NOT_SATISFIED &&
+				p15card->card->type != SC_CARD_TYPE_EDO2) {
 			r = sc_pkcs15_pincache_revalidate(p15card, obj);
 			if (r < 0)
 				break;

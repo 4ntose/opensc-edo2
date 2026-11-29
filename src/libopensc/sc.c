@@ -451,6 +451,8 @@ int sc_path_print(char *buf, size_t buflen, const sc_path_t *path)
 
 	if (buf == NULL || path == NULL)
 		return SC_ERROR_INVALID_ARGUMENTS;
+	if (path->len > SC_MAX_PATH_SIZE || path->aid.len > SC_MAX_AID_SIZE)
+		return SC_ERROR_INVALID_ARGUMENTS;
 
 	if (buflen < path->len * 2 + path->aid.len * 2 + 3)
 		return SC_ERROR_BUFFER_TOO_SMALL;

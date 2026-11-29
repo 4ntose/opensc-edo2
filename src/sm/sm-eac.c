@@ -36,6 +36,17 @@
 char eac_default_flags = 0;
 #define ISO_MSE 0x22
 
+/* sc_pin_cmd() suppresses normal callback logging while CAN is in scope.
+ * Emit only constant stage markers and status/length metadata; never log
+ * PACE secrets, APDU bodies, public keys, tokens, or session keys here. */
+#define EAC_SAFE_DIAG(card, ...) do { \
+	int eac_saved_debug = (card)->ctx->debug; \
+	if (eac_saved_debug < SC_LOG_DEBUG_NORMAL) \
+		(card)->ctx->debug = SC_LOG_DEBUG_NORMAL; \
+	sc_log((card)->ctx, __VA_ARGS__); \
+	(card)->ctx->debug = eac_saved_debug; \
+} while (0)
+
 #if defined(ENABLE_OPENPACE) && defined(ENABLE_SM)
 #include <eac/ca.h>
 #include <eac/cv_cert.h>
@@ -667,6 +678,7 @@ int perform_pace(sc_card_t *card,
 
 	if (!card || !card->reader || !card->reader->ops || !pace_output)
 		return SC_ERROR_INVALID_ARGUMENTS;
+	EAC_SAFE_DIAG(card, "perform_pace: software path entered");
 
 	/* show description in advance to give the user more time to read it...
 	 * This behaviour differs from TR-03119 v1.1 p. 44. */
@@ -762,17 +774,26 @@ int perform_pace(sc_card_t *card,
 			goto err;
 	} else {
 		if (!pace_output->ef_cardaccess_length || !pace_output->ef_cardaccess) {
+			EAC_SAFE_DIAG(card,
+				"perform_pace: EF.CardAccess SFI 0x1C read started");
 			r = get_ef_card_access(card, &pace_output->ef_cardaccess,
 					&pace_output->ef_cardaccess_length);
 			if (r < 0) {
+				EAC_SAFE_DIAG(card,
+					"perform_pace: EF.CardAccess read failed: error=%d length=%lu",
+					r, (unsigned long)pace_output->ef_cardaccess_length);
 				sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not get EF.CardAccess.");
 				goto err;
 			}
+			EAC_SAFE_DIAG(card,
+				"perform_pace: EF.CardAccess read succeeded: length=%lu",
+				(unsigned long)pace_output->ef_cardaccess_length);
 		}
 
 		sc_debug_hex(card->ctx, SC_LOG_DEBUG_SM, "EF.CardAccess", pace_output->ef_cardaccess,
 				pace_output->ef_cardaccess_length);
 
+		EAC_SAFE_DIAG(card, "perform_pace: EF.CardAccess parse started");
 		EAC_init();
 		eac_ctx = EAC_CTX_new();
 		if (!eac_ctx
@@ -782,14 +803,20 @@ int perform_pace(sc_card_t *card,
 			sc_log_openssl(card->ctx);
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not parse EF.CardAccess.");
 			r = SC_ERROR_INTERNAL;
+			EAC_SAFE_DIAG(card, "perform_pace: EF.CardAccess parse failed: error=%d", r);
 			goto err;
 		}
+		EAC_SAFE_DIAG(card, "perform_pace: EF.CardAccess parse succeeded");
 
 		eac_ctx->tr_version = tr_version;
 
+		EAC_SAFE_DIAG(card, "perform_pace: MSE:Set AT started");
 		r = eac_mse_set_at_pace(card, eac_ctx->pace_ctx->protocol,
 				pace_input.pin_id, chat, &pace_output->mse_set_at_sw1,
 				&pace_output->mse_set_at_sw2);
+		EAC_SAFE_DIAG(card,
+			"perform_pace: MSE:Set AT completed: error=%d SW=%02X%02X",
+			r, pace_output->mse_set_at_sw1, pace_output->mse_set_at_sw2);
 		if (r < 0) {
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not select protocol properties "
 					"(MSE: Set AT failed).");
@@ -803,8 +830,12 @@ int perform_pace(sc_card_t *card,
 			goto err;
 		}
 		p = (u8 *) enc_nonce->data;
+		EAC_SAFE_DIAG(card, "perform_pace: General Authenticate step 1 started");
 		r = eac_gen_auth_1_encrypted_nonce(card, &p, &enc_nonce->length);
 		enc_nonce->data = (char *) p;
+		EAC_SAFE_DIAG(card,
+			"perform_pace: General Authenticate step 1 completed: error=%d response_length=%lu",
+			r, (unsigned long)enc_nonce->length);
 		if (r < 0) {
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not get encrypted nonce from card "
 					"(General Authenticate step 1 failed).");
@@ -838,9 +869,13 @@ int perform_pace(sc_card_t *card,
 			goto err;
 		}
 		p = (u8 *) mdata_opp->data;
+		EAC_SAFE_DIAG(card, "perform_pace: General Authenticate step 2 started");
 		r = eac_gen_auth_2_map_nonce(card, (u8 *) mdata->data, mdata->length,
 				&p, &mdata_opp->length);
 		mdata_opp->data = (char *) p;
+		EAC_SAFE_DIAG(card,
+			"perform_pace: General Authenticate step 2 completed: error=%d response_length=%lu",
+			r, (unsigned long)mdata_opp->length);
 		if (r < 0) {
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not exchange mapping data with card "
 					"(General Authenticate step 2 failed).");
@@ -866,9 +901,13 @@ int perform_pace(sc_card_t *card,
 			goto err;
 		}
 		p = (u8 *) pub_opp->data;
+		EAC_SAFE_DIAG(card, "perform_pace: General Authenticate step 3 started");
 		r = eac_gen_auth_3_perform_key_agreement(card, (u8 *) pub->data, pub->length,
 				&p, &pub_opp->length);
 		pub_opp->data = (char *) p;
+		EAC_SAFE_DIAG(card,
+			"perform_pace: General Authenticate step 3 completed: error=%d response_length=%lu",
+			r, (unsigned long)pub_opp->length);
 		if (r < 0) {
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not exchange ephemeral public key with card "
 					"(General Authenticate step 3 failed).");
@@ -895,11 +934,15 @@ int perform_pace(sc_card_t *card,
 			goto err;
 		}
 		p = (u8 *) token_opp->data;
+		EAC_SAFE_DIAG(card, "perform_pace: General Authenticate step 4 started");
 		r = eac_gen_auth_4_mutual_authentication(card, (u8 *) token->data, token->length,
 				&p, &token_opp->length,
 				&pace_output->recent_car, &pace_output->recent_car_length,
 				&pace_output->previous_car, &pace_output->previous_car_length);
 		token_opp->data = (char *) p;
+		EAC_SAFE_DIAG(card,
+			"perform_pace: General Authenticate step 4 completed: error=%d response_length=%lu",
+			r, (unsigned long)token_opp->length);
 
 		if (r < 0) {
 			sc_debug(card->ctx, SC_LOG_DEBUG_VERBOSE, "Could not exchange authentication token with card "
@@ -963,7 +1006,11 @@ int perform_pace(sc_card_t *card,
 		sc_debug_hex(card->ctx, SC_LOG_DEBUG_SM, "ID PCD", pace_output->id_pcd,
 				pace_output->id_pcd_length);
 
+		EAC_SAFE_DIAG(card, "perform_pace: secure-messaging context setup started");
 		r = eac_sm_start(card, eac_ctx, pace_output->id_icc, pace_output->id_icc_length);
+		EAC_SAFE_DIAG(card,
+			"perform_pace: secure-messaging context setup completed: error=%d",
+			r);
 	}
 
 err:
@@ -993,6 +1040,7 @@ err:
 	if (chat)
 		CVC_CHAT_free(chat);
 
+	EAC_SAFE_DIAG(card, "perform_pace: final result=%d", r);
 	if (r < 0)
 		EAC_CTX_clear_free(eac_ctx);
 

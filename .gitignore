@@ -154,3 +154,26 @@ src/tests/fuzzing/fuzz_scconf_parse_string
 openssl_arm64
 openssl_bin
 openpace_bin
+
+# Generated PKCS#11 module configuration
+/src/pkcs11/opensc.module
+
+# eDO2 generated test executables
+/src/tests/edo2-auth-model
+/src/tests/edo2-pkcs11-lifecycle
+/src/tests/edo2-pkcs11-slots
+/src/tests/edo2-pkcs11-verify
+/src/tests/edo2-pkcs15-dir
+/src/tests/edo2-select
+/src/tests/edo2-validation
+/src/tests/pkcs11-tool-login-sequence
+/src/tests/sm-fail-closed
+
+# Generated test reports
+/src/tests/*.log
+/src/tests/*.trs
+
+# Generated unit test executables
+/src/tests/unittests/base64
+/src/tests/unittests/parse_pkcs11_uri
+/src/tests/unittests/strip_pkcs1_2_padding

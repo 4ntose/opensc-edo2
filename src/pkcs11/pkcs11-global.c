@@ -818,11 +818,16 @@ CK_RV C_WaitForSlotEvent(CK_FLAGS flags,   /* blocking/nonblocking flag */
 	/* Detect and add new slots for added readers v2.20 */
 
 	rv = slot_find_changed(&slot_id, mask);
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"PKCS#11 slot-event lifecycle: initial slot rescan rv=0x%lx",
+		rv);
 	if ((rv == CKR_OK) || (flags & CKF_DONT_BLOCK))
 		goto out;
 
 again:
 	sc_log(context, "C_WaitForSlotEvent() reader_states:%p", reader_states);
+	found = NULL;
+	events = 0;
 	sc_pkcs11_unlock();
 	r = sc_wait_for_event(context, mask, &found, &events, -1, &reader_states);
 	/* Was C_Finalize called ? */
@@ -831,6 +836,9 @@ again:
 
 	if ((rv = sc_pkcs11_lock()) != CKR_OK)
 		return rv;
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"PKCS#11 slot-event lifecycle: wait rc=%d events=0x%x reader_found=%u; rescanning current reader state",
+		r, events, found != NULL);
 
 	if (r != SC_SUCCESS) {
 		sc_log(context, "sc_wait_for_event() returned %d\n",  r);
@@ -841,6 +849,9 @@ again:
 	/* If no changed slot was found (maybe an unsupported card
 	 * was inserted/removed) then go waiting again */
 	rv = slot_find_changed(&slot_id, mask);
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"PKCS#11 slot-event lifecycle: post-event slot rescan rv=0x%lx",
+		rv);
 	if (rv != CKR_OK)
 		goto again;
 

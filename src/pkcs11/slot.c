@@ -26,6 +26,7 @@
 #include <stdlib.h>
 
 #include "sc-pkcs11.h"
+#include "edo2-session.h"
 
 /* Print virtual_slots list. Called by DEBUG_VSS(S, C) */
 void _debug_virtual_slots(sc_pkcs11_slot_t *p)
@@ -62,6 +63,115 @@ static struct sc_pkcs11_framework_ops *frameworks[] = {
 #endif
 	NULL
 };
+
+static enum sc_pkcs11_edo2_pace_state reader_auto_pace_state(sc_reader_t *reader)
+{
+	unsigned int i;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+		if (slot && slot->reader == reader && slot->edo2_auto_pace_state !=
+				SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED)
+			return slot->edo2_auto_pace_state;
+	}
+	return SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED;
+}
+
+static const char *edo2_pace_state_name(enum sc_pkcs11_edo2_pace_state state)
+{
+	switch (state) {
+	case SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED:
+		return "NOT_ATTEMPTED";
+	case SC_PKCS11_EDO2_PACE_IN_PROGRESS:
+		return "IN_PROGRESS";
+	case SC_PKCS11_EDO2_PACE_SUCCEEDED:
+		return "SUCCEEDED";
+	case SC_PKCS11_EDO2_PACE_FAILED:
+		return "FAILED";
+	default:
+		return "UNKNOWN";
+	}
+}
+
+int sc_pkcs11_edo2_pace_try_begin(sc_reader_t *reader)
+{
+	unsigned int i;
+	int found = 0;
+	if (!reader || reader_auto_pace_state(reader) !=
+			SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED)
+		return 0;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+		if (slot && slot->reader == reader) {
+			slot->edo2_auto_pace_state = SC_PKCS11_EDO2_PACE_IN_PROGRESS;
+			found = 1;
+		}
+	}
+	if (!found)
+		return 0;
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"eDO2 automatic PACE lifecycle: state=IN_PROGRESS");
+	return 1;
+}
+
+void sc_pkcs11_edo2_pace_try_complete(sc_reader_t *reader,
+		int configured, int result)
+{
+	enum sc_pkcs11_edo2_pace_state state;
+	unsigned int i;
+	if (!reader)
+		return;
+	state = configured ? (result == SC_SUCCESS ?
+			SC_PKCS11_EDO2_PACE_SUCCEEDED : SC_PKCS11_EDO2_PACE_FAILED) :
+			SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+		if (slot && slot->reader == reader)
+			slot->edo2_auto_pace_state = state;
+	}
+	if (configured)
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 automatic PACE lifecycle: state=%s result=%d",
+			state == SC_PKCS11_EDO2_PACE_SUCCEEDED ? "SUCCEEDED" : "FAILED",
+			result);
+}
+
+void sc_pkcs11_edo2_pace_confirm_absence(sc_reader_t *reader)
+{
+	unsigned int i;
+	int cleared = 0;
+	if (!reader)
+		return;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+		if (slot && slot->reader == reader &&
+				slot->edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_SUCCEEDED) {
+			slot->edo2_auto_pace_state = SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED;
+			cleared = 1;
+		}
+	}
+	if (cleared)
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 automatic PACE lifecycle: confirmed card absence; successful-attempt latch cleared");
+}
+
+void sc_pkcs11_edo2_pace_confirm_generation(sc_reader_t *reader)
+{
+	unsigned int i;
+	int cleared = 0;
+	if (!reader)
+		return;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+		if (slot && slot->reader == reader &&
+				slot->edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_SUCCEEDED) {
+			slot->edo2_auto_pace_state = SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED;
+			cleared = 1;
+		}
+	}
+	if (cleared)
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 automatic PACE lifecycle: confirmed PC/SC card generation; successful-attempt latch cleared");
+}
 
 static struct sc_pkcs11_slot * reader_reclaim_slot(sc_reader_t *reader)
 {
@@ -148,17 +258,23 @@ CK_RV create_slot(sc_reader_t *reader)
 		/* reuse the old list of logins/objects since they should be empty */
 		list_t logins = slot->logins;
 		list_t objects = slot->objects;
+		enum sc_pkcs11_edo2_pace_state edo2_auto_pace_state =
+			slot->edo2_auto_pace_state;
 
 		memset(slot, 0, sizeof *slot);
 
 		slot->logins = logins;
 		slot->objects = objects;
+		/* Keep reader-scoped PACE policy across PKCS#11 slot reuse. */
+		slot->edo2_auto_pace_state = edo2_auto_pace_state;
 	}
 
 	slot->login_user = -1;
 	slot->id = (CK_SLOT_ID) list_locate(&virtual_slots, slot);
 	init_slot_info(&slot->slot_info, reader);
 	slot->reader = reader;
+	/* New logical slots for this reader inherit the current lifecycle latch. */
+	slot->edo2_auto_pace_state = reader_auto_pace_state(reader);
 
 	DEBUG_VSS(slot, "Finished initializing this slot");
 
@@ -218,22 +334,54 @@ CK_RV card_detect(sc_reader_t *reader)
 	static int retry = 3;
 
 	sc_log(context, "%s: Detecting smart card", reader->name);
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"eDO2 lifecycle: detect begin auto_pace=%s",
+		edo2_pace_state_name(reader_auto_pace_state(reader)));
 	/* Check if someone inserted a card */
 again:
 	rc = sc_detect_card_presence(reader);
 	if (rc < 0) {
 		sc_log(context, "%s: failed, %s", reader->name, sc_strerror(rc));
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 lifecycle: detect result=error rc=%d auto_pace=%s",
+			rc, edo2_pace_state_name(reader_auto_pace_state(reader)));
 		return sc_to_cryptoki_error(rc, NULL);
 	}
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"eDO2 lifecycle: detect sample present=%u changed=%u generation_changed=%u rc=0x%x auto_pace=%s",
+		!!(rc & SC_READER_CARD_PRESENT),
+		!!(rc & SC_READER_CARD_CHANGED),
+		!!(rc & SC_READER_CARD_GENERATION_CHANGED), (unsigned int)rc,
+		edo2_pace_state_name(reader_auto_pace_state(reader)));
 	if (rc == 0) {
 		sc_log(context, "%s: card absent", reader->name);
+		/* Only an observed absence permits a fresh attempt after successful
+		 * PACE. A failed attempt remains consumed across reinsertion. */
+		sc_pkcs11_edo2_pace_confirm_absence(reader);
+		reader->flags &= ~SC_READER_CARD_GENERATION_CHANGED;
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 lifecycle: detect confirmed-absence auto_pace=%s",
+			edo2_pace_state_name(reader_auto_pace_state(reader)));
 		card_removed(reader);	/* Release all resources */
 		return CKR_TOKEN_NOT_PRESENT;
 	}
 
 	/* If the card was changed, disconnect the current one */
-	if (rc & SC_READER_CARD_CHANGED) {
+	if (rc & (SC_READER_CARD_CHANGED | SC_READER_CARD_GENERATION_CHANGED)) {
 		sc_log(context, "%s: Card changed", reader->name);
+		if ((rc & SC_READER_CARD_GENERATION_CHANGED) &&
+				(rc & SC_READER_CARD_PRESENT)) {
+			sc_pkcs11_edo2_pace_confirm_generation(reader);
+			/* Consume a latched PC/SC event exactly once. */
+			reader->flags &= ~SC_READER_CARD_GENERATION_CHANGED;
+			sc_debug(context, SC_LOG_DEBUG_NORMAL,
+				"eDO2 lifecycle: generation event consumed; auto_pace=%s",
+				edo2_pace_state_name(reader_auto_pace_state(reader)));
+		}
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 lifecycle: changed sample generation=%u auto_pace=%s",
+			!!(rc & SC_READER_CARD_GENERATION_CHANGED),
+			edo2_pace_state_name(reader_auto_pace_state(reader)));
 		/* The following should never happen - but if it
 		 * does we'll be stuck in an endless loop.
 		 * So better be fussy.*/
@@ -374,6 +522,18 @@ again:
 			/* p11card is now bound to some slot */
 			free_p11card = 0;
 		}
+
+		/* Some cards need all application metadata and framework bindings to
+		 * exist before card-specific bootstrap can run. Keep this optional
+		 * lifecycle hook outside the per-application loop. */
+		if (frameworks[i]->post_detect) {
+			rv = frameworks[i]->post_detect(p11card);
+			if (rv != CKR_OK) {
+				sc_log(context, "%s: post-detect hook failed 0x%lX",
+				       reader->name, rv);
+				goto fail;
+			}
+		}
 	}
 
 	sc_log(context, "%s: Detection ended", reader->name);
@@ -498,6 +658,7 @@ CK_RV slot_token_removed(CK_SLOT_ID id)
 {
 	CK_RV rv;
 	int token_was_present;
+	enum sc_pkcs11_edo2_pace_state edo2_auto_pace_state;
 	struct sc_pkcs11_slot *slot;
 	struct sc_pkcs11_object *object;
 
@@ -507,6 +668,7 @@ CK_RV slot_token_removed(CK_SLOT_ID id)
 		return rv;
 
 	token_was_present = (slot->slot_info.flags & CKF_TOKEN_PRESENT);
+	edo2_auto_pace_state = slot->edo2_auto_pace_state;
 
 	/* Terminate active sessions */
 	sc_pkcs11_close_all_sessions(id);
@@ -529,6 +691,10 @@ CK_RV slot_token_removed(CK_SLOT_ID id)
 	/* Reset relevant slot properties */
 	slot->slot_info.flags &= ~CKF_TOKEN_PRESENT;
 	slot->login_user = -1;
+	slot->edo2_pace_generation = 0;
+	slot->edo2_pin1_generation = 0;
+	slot->edo2_role = PKCS11_EDO2_ROLE_UNSET;
+	slot->edo2_auto_pace_state = edo2_auto_pace_state;
 	slot->profile = NULL;
 	pop_all_login_states(slot);
 

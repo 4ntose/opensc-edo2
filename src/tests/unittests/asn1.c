@@ -278,7 +278,7 @@ static void torture_asn1_decode_entry_octet_string_empty(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, 0, DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, 0, DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, 0);
 	assert_null(result);
@@ -300,7 +300,7 @@ static void torture_asn1_decode_entry_octet_string_short(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, sizeof(octet_string));
 	assert_memory_equal(result, octet_string, resultlen);
@@ -326,7 +326,7 @@ static void torture_asn1_decode_entry_octet_string_unsigned(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, sizeof(octet_string) -1);
 	assert_memory_equal(result, octet_string + 1, resultlen);
@@ -348,7 +348,7 @@ static void torture_asn1_decode_entry_octet_string_pre_allocated(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, sizeof(octet_string));
 	assert_memory_equal(result, octet_string, resultlen);
@@ -369,7 +369,7 @@ static void torture_asn1_decode_entry_octet_string_pre_allocated_truncate(void *
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, octet_string, sizeof(octet_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, sizeof(result));
 	assert_memory_equal(result, octet_string, resultlen);
@@ -390,7 +390,7 @@ static void torture_asn1_decode_entry_bit_string_empty(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, 0);
 	assert_null(result);
@@ -413,7 +413,7 @@ static void torture_asn1_decode_entry_bit_string_short(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, 8);
 	assert_memory_equal(exp_result, result, resultlen/8);
@@ -436,7 +436,7 @@ static void torture_asn1_decode_entry_bit_string_ni(void **state)
 
 	/* set the pointers to the expected results */
 	sc_format_asn1_entry(asn1_struct, &result, &resultlen, 0);
-	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH);
+	rv = asn1_decode_entry(ctx, asn1_struct, bit_string, sizeof(bit_string), DEPTH, 0);
 	assert_int_equal(rv, SC_SUCCESS);
 	assert_int_equal(resultlen, 8);
 	assert_memory_equal(bit_string + 1, result, resultlen/8);

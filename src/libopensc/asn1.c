@@ -35,7 +35,7 @@
 
 static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		       const u8 *in, size_t len, const u8 **newp, size_t *len_left,
-		       int choice, int depth);
+		       int choice, int depth, int safe);
 static int asn1_encode(sc_context_t *ctx, const struct sc_asn1_entry *asn1,
 		       u8 **ptr, size_t *size, int depth);
 static int asn1_write_element(sc_context_t *ctx, unsigned int tag,
@@ -1146,7 +1146,7 @@ static const struct sc_asn1_entry c_asn1_path[5] = {
 };
 
 static int asn1_decode_path(sc_context_t *ctx, const u8 *in, size_t len,
-			    sc_path_t *path, int depth)
+			    sc_path_t *path, int depth, int safe)
 {
 	int idx, count, r;
 	struct sc_asn1_entry asn1_path_ext[3], asn1_path[5];
@@ -1166,7 +1166,7 @@ static int asn1_decode_path(sc_context_t *ctx, const u8 *in, size_t len,
 	sc_format_asn1_entry(asn1_path + 2, &count, NULL, 0);
 	sc_format_asn1_entry(asn1_path + 3, asn1_path_ext, NULL, 0);
 
-	r = asn1_decode(ctx, asn1_path, in, len, NULL, NULL, 0, depth + 1);
+	r = asn1_decode(ctx, asn1_path, in, len, NULL, NULL, 0, depth + 1, safe);
 	if (r)
 		return r;
 
@@ -1240,7 +1240,7 @@ static const struct sc_asn1_entry c_asn1_se_info[4] = {
 };
 
 static int asn1_decode_se_info(sc_context_t *ctx, const u8 *obj, size_t objlen,
-			       sc_pkcs15_sec_env_info_t ***se, size_t *num, int depth)
+			       sc_pkcs15_sec_env_info_t ***se, size_t *num, int depth, int safe)
 {
 	struct sc_pkcs15_sec_env_info **ses;
 	const unsigned char *ptr = obj;
@@ -1268,7 +1268,7 @@ static int asn1_decode_se_info(sc_context_t *ctx, const u8 *obj, size_t objlen,
 		sc_format_asn1_entry(asn1_se_info + 2, &si.aid.value, &si.aid.len, 0);
 		sc_format_asn1_entry(asn1_se + 0, asn1_se_info, NULL, 0);
 
-		ret = asn1_decode(ctx, asn1_se, ptr, ptrlen, &ptr, &ptrlen, 0, depth+1);
+		ret = asn1_decode(ctx, asn1_se, ptr, ptrlen, &ptr, &ptrlen, 0, depth+1, safe);
 		if (ret != SC_SUCCESS)
 			goto err;
 		if (!(asn1_se_info[1].flags & SC_ASN1_PRESENT))
@@ -1426,7 +1426,7 @@ static int asn1_decode_p15_object(sc_context_t *ctx, const u8 *in,
 	sc_format_asn1_entry(asn1_p15_obj + 2, obj->asn1_subclass_attr, NULL, 0);
 	sc_format_asn1_entry(asn1_p15_obj + 3, obj->asn1_type_attr, NULL, 0);
 
-	r = asn1_decode(ctx, asn1_p15_obj, in, len, NULL, NULL, 0, depth + 1);
+	r = asn1_decode(ctx, asn1_p15_obj, in, len, NULL, NULL, 0, depth + 1, 0);
 	return r;
 }
 
@@ -1487,7 +1487,7 @@ static int asn1_encode_p15_object(sc_context_t *ctx, const struct sc_asn1_pkcs15
 }
 
 static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
-			     const u8 *obj, size_t objlen, int depth)
+			     const u8 *obj, size_t objlen, int depth, int safe)
 {
 	void *parm = entry->parm;
 	int (*callback_func)(sc_context_t *nctx, void *arg, const u8 *nobj,
@@ -1497,23 +1497,25 @@ static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
 
 	callback_func = parm;
 
-	sc_debug(ctx, SC_LOG_DEBUG_ASN1, "%*.*sdecoding '%s', raw data:%s%s\n",
-		depth, depth, "", entry->name,
-		sc_dump_hex(obj, objlen > 16  ? 16 : objlen),
-		objlen > 16 ? "..." : "");
+	if (!safe)
+		sc_debug(ctx, SC_LOG_DEBUG_ASN1, "%*.*sdecoding '%s', raw data:%s%s\n",
+			depth, depth, "", entry->name,
+			sc_dump_hex(obj, objlen > 16  ? 16 : objlen),
+			objlen > 16 ? "..." : "");
 
 	switch (entry->type) {
 	case SC_ASN1_STRUCT:
 		if (parm != NULL)
 			r = asn1_decode(ctx, (struct sc_asn1_entry *) parm, obj,
-				       objlen, NULL, NULL, 0, depth + 1);
+				       objlen, NULL, NULL, 0, depth + 1, safe);
 		break;
 	case SC_ASN1_NULL:
 		break;
 	case SC_ASN1_BOOLEAN:
 		if (parm != NULL) {
 			if (objlen != 1) {
-				sc_debug(ctx, SC_LOG_DEBUG_ASN1,
+				if (!safe)
+					sc_debug(ctx, SC_LOG_DEBUG_ASN1,
 					 "invalid ASN.1 object length: %"SC_FORMAT_LEN_SIZE_T"u\n",
 					 objlen);
 				r = SC_ERROR_INVALID_ASN1_OBJECT;
@@ -1525,7 +1527,8 @@ static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
 	case SC_ASN1_ENUMERATED:
 		if (parm != NULL) {
 			r = sc_asn1_decode_integer(obj, objlen, (int *) entry->parm, 0);
-			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "%*.*sdecoding '%s' returned %d\n", depth, depth, "",
+			if (!safe)
+				sc_debug(ctx, SC_LOG_DEBUG_ASN1, "%*.*sdecoding '%s' returned %d\n", depth, depth, "",
 					entry->name, *((int *) entry->parm));
 		}
 		break;
@@ -1640,7 +1643,7 @@ static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
 		break;
 	case SC_ASN1_PATH:
 		if (entry->parm != NULL)
-			r = asn1_decode_path(ctx, obj, objlen, (sc_path_t *) parm, depth);
+			r = asn1_decode_path(ctx, obj, objlen, (sc_path_t *) parm, depth, safe);
 		break;
 	case SC_ASN1_PKCS15_ID:
 		if (entry->parm != NULL) {
@@ -1661,7 +1664,7 @@ static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
 		break;
 	case SC_ASN1_SE_INFO:
 		if (entry->parm != NULL)
-			r = asn1_decode_se_info(ctx, obj, objlen, (sc_pkcs15_sec_env_info_t ***)entry->parm, len, depth);
+			r = asn1_decode_se_info(ctx, obj, objlen, (sc_pkcs15_sec_env_info_t ***)entry->parm, len, depth, safe);
 		break;
 	case SC_ASN1_CALLBACK:
 		if (entry->parm != NULL)
@@ -1672,7 +1675,22 @@ static int asn1_decode_entry(sc_context_t *ctx,struct sc_asn1_entry *entry,
 		return SC_ERROR_INVALID_ASN1_OBJECT;
 	}
 	if (r) {
-		sc_debug(ctx, SC_LOG_DEBUG_ASN1, "decoding of ASN.1 object '%s' failed: %s\n", entry->name,
+		if (safe && r == SC_ERROR_BUFFER_TOO_SMALL &&
+		    entry->type != SC_ASN1_STRUCT && entry->type != SC_ASN1_CHOICE &&
+		    entry->type != SC_ASN1_SE_INFO && entry->type != SC_ASN1_PATH) {
+			size_t capacity = len ? *len : 0;
+			size_t actual = objlen;
+			if (entry->type == SC_ASN1_BIT_STRING ||
+			    entry->type == SC_ASN1_BIT_STRING_NI ||
+			    entry->type == SC_ASN1_BIT_FIELD)
+				actual = objlen ? objlen - 1 : 0;
+			sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+				"eDO2 TokenInfo ASN.1 bound failure: field=%s tag=0x%x actual=%zu capacity=%zu\n",
+				entry->name ? entry->name : "(unnamed)", entry->tag,
+				actual, capacity);
+		}
+		if (!safe)
+			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "decoding of ASN.1 object '%s' failed: %s\n", entry->name,
 		      sc_strerror(r));
 		return r;
 	}
@@ -1714,14 +1732,15 @@ static void sc_free_entry(struct sc_asn1_entry *asn1) {
 
 static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		       const u8 *in, size_t len, const u8 **newp, size_t *len_left,
-		       int choice, int depth)
+		       int choice, int depth, int safe)
 {
 	int r, idx = 0;
 	const u8 *p = in, *obj;
 	struct sc_asn1_entry *entry = asn1;
 	size_t left = len, objlen;
 
-	sc_debug(ctx, SC_LOG_DEBUG_ASN1,
+	if (!safe)
+		sc_debug(ctx, SC_LOG_DEBUG_ASN1,
 		 "%*.*s""called, left=%"SC_FORMAT_LEN_SIZE_T"u, depth %d%s\n",
 		 depth, depth, "", left, depth, choice ? ", choice" : "");
 
@@ -1734,7 +1753,8 @@ static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		 * to complain about */
 		if (asn1->name == NULL)
 			return 0;
-		sc_debug(ctx, SC_LOG_DEBUG_ASN1, "End of ASN.1 stream, "
+		if (!safe)
+			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "End of ASN.1 stream, "
 			      "non-optional field \"%s\" not found\n",
 			      asn1->name);
 		return SC_ERROR_ASN1_OBJECT_NOT_FOUND;
@@ -1745,7 +1765,8 @@ static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 	for (idx = 0; asn1[idx].name != NULL; idx++) {
 		entry = &asn1[idx];
 
-		sc_debug(ctx, SC_LOG_DEBUG_ASN1, "Looking for '%s', tag 0x%x%s%s\n",
+		if (!safe)
+			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "Looking for '%s', tag 0x%x%s%s\n",
 			entry->name, entry->tag, choice? ", CHOICE" : "",
 			(entry->flags & SC_ASN1_OPTIONAL)? ", OPTIONAL": "");
 
@@ -1753,7 +1774,7 @@ static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		if (entry->type == SC_ASN1_CHOICE) {
 			r = asn1_decode(ctx,
 				(struct sc_asn1_entry *) entry->parm,
-				p, left, &p, &left, 1, depth + 1);
+				p, left, &p, &left, 1, depth + 1, safe);
 			if (r >= 0)
 				r = 0;
 			goto decode_ok;
@@ -1761,13 +1782,15 @@ static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 
 		obj = sc_asn1_skip_tag(ctx, &p, &left, entry->tag, &objlen);
 		if (obj == NULL) {
-			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "'%s' not present\n", entry->name);
+			if (!safe)
+				sc_debug(ctx, SC_LOG_DEBUG_ASN1, "'%s' not present\n", entry->name);
 			if (choice)
 				continue;
 			if (entry->flags & SC_ASN1_OPTIONAL)
 				continue;
-			sc_debug(ctx, SC_LOG_DEBUG_ASN1, "mandatory ASN.1 object '%s' not found\n", entry->name);
-			if (left) {
+			if (!safe)
+				sc_debug(ctx, SC_LOG_DEBUG_ASN1, "mandatory ASN.1 object '%s' not found\n", entry->name);
+			if (left && !safe) {
 				u8 line[128], *linep = line;
 				size_t i;
 
@@ -1781,7 +1804,12 @@ static int asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 			sc_free_entry(asn1);
 			SC_FUNC_RETURN(ctx, SC_LOG_DEBUG_ASN1, SC_ERROR_ASN1_OBJECT_NOT_FOUND);
 		}
-		r = asn1_decode_entry(ctx, entry, obj, objlen, depth);
+		if (safe)
+			sc_debug(ctx, SC_LOG_DEBUG_VERBOSE_TOOL,
+				"eDO2 TokenInfo ASN.1 node: depth=%d field=%s tag=0x%x length=%zu\n",
+				depth, entry->name ? entry->name : "(unnamed)",
+				entry->tag, objlen);
+		r = asn1_decode_entry(ctx, entry, obj, objlen, depth, safe);
 
 decode_ok:
 		if (r)
@@ -1803,13 +1831,19 @@ decode_ok:
 int sc_asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		   const u8 *in, size_t len, const u8 **newp, size_t *len_left)
 {
-	return asn1_decode(ctx, asn1, in, len, newp, len_left, 0, 0);
+	return asn1_decode(ctx, asn1, in, len, newp, len_left, 0, 0, 0);
+}
+
+int sc_asn1_decode_safe(sc_context_t *ctx, struct sc_asn1_entry *asn1,
+			const u8 *in, size_t len, const u8 **newp, size_t *len_left)
+{
+	return asn1_decode(ctx, asn1, in, len, newp, len_left, 0, 0, 1);
 }
 
 int sc_asn1_decode_choice(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 			  const u8 *in, size_t len, const u8 **newp, size_t *len_left)
 {
-	return asn1_decode(ctx, asn1, in, len, newp, len_left, 1, 0);
+	return asn1_decode(ctx, asn1, in, len, newp, len_left, 1, 0, 0);
 }
 
 static int asn1_encode_entry(sc_context_t *ctx, const struct sc_asn1_entry *entry,
@@ -2089,7 +2123,7 @@ _sc_asn1_decode(sc_context_t *ctx, struct sc_asn1_entry *asn1,
 		       const u8 *in, size_t len, const u8 **newp, size_t *left,
 		       int choice, int depth)
 {
-	return asn1_decode(ctx, asn1, in, len, newp, left, choice, depth);
+	return asn1_decode(ctx, asn1, in, len, newp, left, choice, depth, 0);
 }
 
 int
@@ -2151,11 +2185,18 @@ sc_asn1_sig_value_rs_to_sequence(struct sc_context *ctx, unsigned char *in, size
 {
 	struct sc_asn1_entry asn1_sig_value[C_ASN1_SIG_VALUE_SIZE];
 	struct sc_asn1_entry asn1_sig_value_coefficients[C_ASN1_SIG_VALUE_COEFFICIENTS_SIZE];
-	unsigned char *r = in, *s = in + inlen/2;
-	size_t r_len = inlen/2, s_len = inlen/2;
+	unsigned char *r, *s;
+	size_t r_len, s_len;
 	int rv;
 
 	LOG_FUNC_CALLED(ctx);
+	if (!in || inlen == 0 || (inlen & 1) || !buf || !buflen)
+		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_ARGUMENTS);
+	*buf = NULL;
+	*buflen = 0;
+	r = in;
+	s = in + inlen / 2;
+	r_len = s_len = inlen / 2;
 
 	/* R/S are filled up with zeroes, we do not want that in sequence format */
 	while(r_len > 1 && *r == 0x00) {
@@ -2188,12 +2229,15 @@ sc_asn1_sig_value_sequence_to_rs(struct sc_context *ctx, const unsigned char *in
 	struct sc_asn1_entry asn1_sig_value[C_ASN1_SIG_VALUE_SIZE];
 	struct sc_asn1_entry asn1_sig_value_coefficients[C_ASN1_SIG_VALUE_COEFFICIENTS_SIZE];
 	unsigned char *r = NULL, *s = NULL;
-	size_t r_len = 0, s_len = 0, halflen = buflen/2;
+	size_t r_len = 0, s_len = 0, halflen;
+	const unsigned char *rest = NULL;
+	size_t rest_len = 0;
 	int rv;
 
 	LOG_FUNC_CALLED(ctx);
-	if (!buf || !buflen)
+	if (!in || !inlen || !buf || buflen < 2 || (buflen & 1))
 		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_ARGUMENTS);
+	halflen = buflen / 2;
 
 	sc_copy_asn1_entry(c_asn1_sig_value, asn1_sig_value);
 	sc_format_asn1_entry(asn1_sig_value + 0, asn1_sig_value_coefficients, NULL, 0);
@@ -2202,8 +2246,12 @@ sc_asn1_sig_value_sequence_to_rs(struct sc_context *ctx, const unsigned char *in
 	sc_format_asn1_entry(asn1_sig_value_coefficients + 0, &r, &r_len, 0);
 	sc_format_asn1_entry(asn1_sig_value_coefficients + 1, &s, &s_len, 0);
 
-	rv = sc_asn1_decode(ctx, asn1_sig_value, in, inlen, NULL, NULL);
+	rv = sc_asn1_decode(ctx, asn1_sig_value, in, inlen, &rest, &rest_len);
 	LOG_TEST_GOTO_ERR(ctx, rv, "ASN.1 decoding ECDSA-Sig-Value failed");
+	if (rest_len != 0 || r_len == 0 || s_len == 0) {
+		rv = SC_ERROR_INVALID_DATA;
+		goto err;
+	}
 
 	if (halflen < r_len || halflen < s_len)   {
 		rv = SC_ERROR_BUFFER_TOO_SMALL;
@@ -2229,52 +2277,85 @@ err:
 	LOG_FUNC_RETURN(ctx, rv);
 }
 
+/* The ECDSA INTEGER and SEQUENCE tags are one octet. Check DER's shortest
+ * length form after sc_asn1_read_tag() has checked the encoded value bounds. */
+static int asn1_der_length_is_canonical(const u8 *tlv, size_t header_len, size_t content_len)
+{
+	size_t length_octets, min_octets = 0, value = content_len;
+
+	if (!tlv || header_len < 2)
+		return 0;
+	if ((tlv[1] & 0x80) == 0)
+		return header_len == 2 && tlv[1] == content_len;
+
+	length_octets = tlv[1] & 0x7f;
+	if (length_octets == 0 || header_len != length_octets + 2 || content_len < 128 || tlv[2] == 0)
+		return 0;
+	while (value != 0) {
+		min_octets++;
+		value >>= 8;
+	}
+	return length_octets == min_octets;
+}
+
 int sc_asn1_decode_ecdsa_signature(sc_context_t *ctx, const u8 *data, size_t datalen, size_t fieldsize, u8 **out, size_t outlen) {
 	int i, r;
-	const unsigned char *pseq, *pint, *pend;
+	const unsigned char *pseq, *pint, *pend, *tlv_start;
 	unsigned int cla, tag;
-	size_t seqlen, intlen;
+	size_t seqlen, intlen, sequence_header_len, integer_header_len;
 
-	if (!ctx || !data || !out || !(*out)) {
+	if (!ctx || !data || datalen == 0 || !out || !(*out) || fieldsize == 0
+	    || fieldsize > (size_t)INT_MAX / 2) {
 		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_ARGUMENTS);
 	}
 	if (outlen < 2 * fieldsize) {
-		LOG_TEST_RET(ctx, SC_ERROR_INVALID_DATA, "Output too small for EC signature");
+		LOG_FUNC_RETURN(ctx, SC_ERROR_BUFFER_TOO_SMALL);
 	}
-
-	memset(*out, 0, outlen);
 
 	pseq = data;
 	r = sc_asn1_read_tag(&pseq, datalen, &cla, &tag, &seqlen);
-	if (pseq == NULL || r < 0 || seqlen == 0 || (cla | tag) != 0x30)
-		LOG_TEST_RET(ctx, SC_ERROR_INVALID_DATA, "Can not find 0x30 tag");
+	if (pseq == NULL || r < 0 || (cla | tag) != 0x30)
+		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+	sequence_header_len = (size_t)(pseq - data);
+	if (seqlen == 0 || seqlen != datalen - sequence_header_len
+	    || !asn1_der_length_is_canonical(data, sequence_header_len, seqlen))
+		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
 
 	pint = pseq;
 	pend = pseq + seqlen;
 	for (i = 0; i < 2; i++) {
-		r = sc_asn1_read_tag(&pint, (pend - pint), &cla, &tag, &intlen);
-		if (pint == NULL || r < 0 || intlen == 0 || (cla | tag) != 0x02) {
-			r = SC_ERROR_INVALID_DATA;
-			LOG_TEST_GOTO_ERR(ctx, SC_ERROR_INVALID_DATA, "Can not find 0x02");
-		}
+		tlv_start = pint;
+		r = sc_asn1_read_tag(&pint, (size_t)(pend - pint), &cla, &tag, &intlen);
+		if (pint == NULL || r < 0 || intlen == 0 || (cla | tag) != 0x02)
+			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+		integer_header_len = (size_t)(pint - tlv_start);
+		if (!asn1_der_length_is_canonical(tlv_start, integer_header_len, intlen))
+			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
 
-		if (intlen == fieldsize + 1) { /* drop leading 00 if present */
-			if (*pint != 0x00) {
-				r = SC_ERROR_INVALID_DATA;
-				LOG_TEST_GOTO_ERR(ctx, SC_ERROR_INVALID_DATA, "Signature too long");
+		/* ECDSA-Sig-Value uses positive, minimally encoded DER INTEGERs. */
+		if (*pint & 0x80)
+			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+		if (*pint == 0) {
+			if (intlen > 1 && (pint[1] & 0x80) == 0)
+				LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+			if (intlen > fieldsize + 1)
+				LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+			if (intlen > 1) {
+				pint++;
+				intlen--;
 			}
-			pint++;
-			intlen--;
+		} else if (intlen > fieldsize) {
+			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
 		}
-		if (intlen > fieldsize) {
-			r = SC_ERROR_INVALID_DATA;
-			LOG_TEST_GOTO_ERR(ctx, SC_ERROR_INVALID_DATA, "Signature too long");
-		}
-		memcpy(*out + fieldsize * i + fieldsize - intlen , pint, intlen);
-		pint += intlen; /* next integer */
+		if (intlen > fieldsize)
+			LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+		if (i == 0)
+			memset(*out, 0, 2 * fieldsize);
+		memcpy(*out + fieldsize * (size_t)i + fieldsize - intlen, pint, intlen);
+		pint += intlen;
 	}
-	r = (int)(2 * fieldsize);
-err:
-	LOG_FUNC_RETURN(ctx, r);
+	if (pint != pend)
+		LOG_FUNC_RETURN(ctx, SC_ERROR_INVALID_DATA);
+	LOG_FUNC_RETURN(ctx, (int)(2 * fieldsize));
 }
 

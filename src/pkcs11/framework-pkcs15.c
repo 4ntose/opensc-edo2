@@ -25,8 +25,10 @@
 #include <ctype.h>
 #include "libopensc/log.h"
 #include "libopensc/internal.h"
+#include "libopensc/card-edo2.h"
 #include "libopensc/asn1.h"
 #include "libopensc/cardctl.h"
+#include "libopensc/pkcs15-syn.h"
 #include "ui/notify.h"
 #include "common/compat_strnlen.h"
 #ifdef ENABLE_OPENSSL
@@ -40,6 +42,8 @@
 #endif
 
 #include "sc-pkcs11.h"
+#include "edo2-usage.h"
+#include "edo2-session.h"
 #ifdef USE_PKCS15_INIT
 #include "pkcs15init/pkcs15-init.h"
 #endif
@@ -100,6 +104,10 @@ struct pkcs15_prkey_object {
 
 	struct sc_pkcs15_prkey_info *	prv_info;
 	struct sc_pkcs15_pubkey *	pub_data;
+	/* eDO2 identity role was resolved against the real PKCS#15 objects and
+	 * certificate while publishing this wrapper. Bind that result to the
+	 * current PACE generation so C_Sign need not reread certificates. */
+	uint64_t			edo2_identity_pace_generation;
 };
 #define prv_flags		base.base.flags
 #define prv_p15obj		base.p15_object
@@ -592,16 +600,13 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
 			goto out;
 		}
 
-		sc_pkcs15_get_pin_info(p15card, auth);
+		/* eDO2 exposes retry state only from an authentication result; avoid
+		 * issuing GET INFO from the observational C_GetTokenInfo entry point. */
+		if (!pkcs11_edo2_slot(slot))
+			sc_pkcs15_get_pin_info(p15card, auth);
 
-		if (pin_info->tries_left >= 0) {
-			if (pin_info->tries_left == 1 || pin_info->max_tries == 1)
-				slot->token_info.flags |= CKF_USER_PIN_FINAL_TRY;
-			else if (pin_info->tries_left == 0)
-				slot->token_info.flags |= CKF_USER_PIN_LOCKED;
-			else if (pin_info->max_tries > 1 && pin_info->tries_left < pin_info->max_tries)
-				slot->token_info.flags |= CKF_USER_PIN_COUNT_LOW;
-		}
+		slot->token_info.flags |= pkcs11_edo2_retry_flags(
+				pin_info->tries_left, pin_info->max_tries);
 		if (pin_info->logged_in & SC_PIN_STATE_NEEDS_CHANGE) {
 			slot->token_info.flags |= CKF_USER_PIN_TO_BE_CHANGED;
 		}
@@ -1542,7 +1547,8 @@ _add_pin_related_objects(struct sc_pkcs11_slot *slot, struct sc_pkcs15_object *p
 			continue;
 		/* Some objects have an auth_id even though they are
 		 * not private. Just ignore those... */
-		if (!(obj->p15_object->flags & SC_PKCS15_CO_FLAG_PRIVATE))
+		if (!(obj->p15_object->flags & SC_PKCS15_CO_FLAG_PRIVATE) ||
+				!pkcs11_edo2_can_discover(slot, obj->p15_object))
 			continue;
 		sc_log(context, "ObjID(%p,%.*s,%x):%s", obj, (int) sizeof obj->p15_object->label, obj->p15_object->label,
 				obj->p15_object->type, sc_pkcs15_print_id(&obj->p15_object->auth_id));
@@ -1630,6 +1636,521 @@ _add_public_objects(struct sc_pkcs11_slot *slot, struct pkcs15_fw_data *fw_data)
 		pkcs15_add_object(slot, obj, NULL);
 	}
 	_add_profile_object(slot, fw_data, public_certificates);
+}
+
+static CK_RV
+pkcs15_edo2_publish_pin1_slot(struct sc_pkcs11_slot *bootstrap_slot,
+		struct pkcs15_fw_data *fw_data, struct sc_pkcs15_object *pin_obj,
+		struct sc_app_info *app_info, int fw_data_idx)
+{
+	struct sc_pkcs11_slot *pin_slot = NULL;
+	struct sc_pkcs15_auth_info *pin_info;
+	size_t i;
+	CK_RV rv;
+
+	if (!pkcs11_edo2_slot(bootstrap_slot) || !fw_data || !pin_obj ||
+			!pin_obj->data || !pin_obj->df || pin_obj->df->type != SC_PKCS15_AODF)
+		return CKR_ARGUMENTS_BAD;
+	pin_info = pin_obj->data;
+	rv = sc_edo2_set_pin1_reference(bootstrap_slot->p11card->card,
+			pin_info->attrs.pin.reference);
+	if (rv != SC_SUCCESS)
+		return sc_to_cryptoki_error(rv, "eDO2 PIN1 slot");
+
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *candidate = list_get_at(&virtual_slots, i);
+		if (candidate && candidate != bootstrap_slot &&
+				candidate->p11card == bootstrap_slot->p11card &&
+				candidate->edo2_role == PKCS11_EDO2_ROLE_PIN1) {
+			pin_slot = candidate;
+			break;
+		}
+	}
+	if (!pin_slot) {
+		rv = pkcs15_create_slot(bootstrap_slot->p11card, fw_data,
+				pin_obj, app_info, &pin_slot);
+		if (rv != CKR_OK && create_slot(bootstrap_slot->reader) == CKR_OK)
+			rv = pkcs15_create_slot(bootstrap_slot->p11card, fw_data,
+					pin_obj, app_info, &pin_slot);
+		if (rv != CKR_OK)
+			return rv;
+		bootstrap_slot->p11card->num_slots++;
+		pin_slot->edo2_role = PKCS11_EDO2_ROLE_PIN1;
+		pin_slot->edo2_pace_generation = sc_edo2_pace_generation(
+				bootstrap_slot->p11card->card);
+		if (!pin_slot->edo2_pace_generation)
+			return CKR_USER_NOT_LOGGED_IN;
+		pin_slot->edo2_pin1_generation = 0;
+		pin_slot->fw_data_idx = fw_data_idx;
+		_add_pin_related_objects(pin_slot, pin_obj, fw_data, NULL);
+		/* Public wrappers may already be attached to the CAN token. They are
+		 * shared PKCS#11 objects, so attach them directly to this logical token
+		 * instead of relying on _add_public_objects()'s global SEEN filter. */
+		for (i = 0; i < fw_data->num_objects; i++) {
+			struct pkcs15_any_object *obj = fw_data->objects[i];
+			if (__p15_type(obj) == (unsigned int)-1 ||
+					(obj->p15_object->flags & SC_PKCS15_CO_FLAG_PRIVATE) ||
+					!pkcs11_edo2_can_discover(pin_slot, obj->p15_object))
+				continue;
+			pkcs15_add_object(pin_slot, obj, NULL);
+		}
+		_add_profile_object(pin_slot, fw_data, 1);
+	} else {
+		struct pkcs15_slot_data *data = slot_data(pin_slot->fw_data);
+		if (!data) {
+			pkcs11_edo2_safe_diagnostic("slot-existing-state", CKR_GENERAL_ERROR,
+					0, 0);
+			return CKR_GENERAL_ERROR;
+		}
+		data->auth_obj = pin_obj;
+		pin_slot->fw_data_idx = fw_data_idx;
+		pin_slot->edo2_role = PKCS11_EDO2_ROLE_PIN1;
+		pin_slot->edo2_pace_generation = sc_edo2_pace_generation(
+				bootstrap_slot->p11card->card);
+		pin_slot->edo2_pin1_generation = 0;
+		if (!pin_slot->edo2_pace_generation)
+			return CKR_USER_NOT_LOGGED_IN;
+		for (i = 0; i < fw_data->num_objects; i++) {
+			struct pkcs15_any_object *obj = fw_data->objects[i];
+			if (__p15_type(obj) == (unsigned int)-1 ||
+					!pkcs11_edo2_can_discover(pin_slot, obj->p15_object) ||
+					!sc_pkcs15_compare_id(&pin_info->auth_id,
+							&obj->p15_object->auth_id))
+				continue;
+			pkcs15_add_object(pin_slot, obj, NULL);
+		}
+	}
+	return CKR_OK;
+}
+
+/* Run the same post-CAN/PACE identity resolution and slot publication from
+ * C_Login and the offline PKCS#11 regression.  A successful CAN login must
+ * not hide a failed PIN1 slot publication from its caller. */
+static CK_RV
+pkcs15_edo2_publish_pin1_after_can(struct sc_pkcs11_slot *bootstrap_slot,
+		struct pkcs15_fw_data *fw_data)
+{
+	struct sc_pkcs15_object *identity_pin = NULL;
+	int identity_rc;
+	CK_RV rv;
+
+	if (!pkcs11_edo2_slot(bootstrap_slot) ||
+			bootstrap_slot->edo2_role != PKCS11_EDO2_ROLE_CAN || !fw_data ||
+			!fw_data->p15_card)
+		return CKR_ARGUMENTS_BAD;
+
+	identity_rc = sc_pkcs15_edo2_find_identity_auth(fw_data->p15_card,
+			&identity_pin);
+	pkcs11_edo2_safe_diagnostic("identity-resolution", identity_rc, 0, 0);
+	if (identity_rc != SC_SUCCESS) {
+		sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL,
+			"eDO2 PIN1 publication stage=identity-resolution rc=%d", identity_rc);
+		return sc_to_cryptoki_error(identity_rc, "eDO2 PIN1 identity resolution");
+	}
+
+	rv = pkcs15_edo2_publish_pin1_slot(bootstrap_slot, fw_data, identity_pin,
+			bootstrap_slot->app_info, bootstrap_slot->fw_data_idx);
+	pkcs11_edo2_safe_diagnostic("slot-registration", (long)rv,
+			(unsigned long)list_size(&virtual_slots),
+			(unsigned long)bootstrap_slot->p11card->num_slots);
+	sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL,
+		"eDO2 PIN1 publication stage=slot-registration rv=0x%lx", rv);
+	return rv;
+}
+
+static int
+pkcs15_login_has_discovery_work(const struct sc_pkcs15_card *p15card,
+		const struct sc_pkcs15_object *last_object)
+{
+	/* Most cards have their PKCS#15 object list before login. eDO2 can expose
+	 * an empty bootstrap list until PACE; its post-login bind is what discovers
+	 * the real AODF and certificate/key objects. */
+	return last_object != NULL || (p15card && p15card->card &&
+		p15card->card->type == SC_CARD_TYPE_EDO2);
+}
+
+static unsigned int
+pkcs15_login_discovery_class_mask(const struct sc_pkcs15_card *p15card)
+{
+	unsigned int class_mask = SC_PKCS15_SEARCH_CLASS_PRKEY |
+		SC_PKCS15_SEARCH_CLASS_PUBKEY | SC_PKCS15_SEARCH_CLASS_CERT |
+		SC_PKCS15_SEARCH_CLASS_DATA;
+
+	/* The CAN bootstrap creates only a synthetic AODF object. After PACE, the
+	 * eDO2 identity resolver needs the real AODF entries parsed alongside the
+	 * key and certificate directories. Other cards retain the historical mask. */
+	if (p15card && p15card->card &&
+			p15card->card->type == SC_CARD_TYPE_EDO2)
+		class_mask |= SC_PKCS15_SEARCH_CLASS_AUTH;
+	return class_mask;
+}
+
+/* Retain only the uniquely resolved eDO2 identity-authentication private key
+ * in framework data. It is deliberately not attached to the CAN slot; the
+ * PIN1 slot publishes it later after matching the PKCS#15 auth_id. */
+static int
+pkcs15_edo2_create_identity_private_key(struct pkcs15_fw_data *fw_data,
+		struct sc_pkcs15_object *p15_obj, struct pkcs15_any_object **fw_obj)
+{
+	struct pkcs15_any_object *any_obj = NULL;
+	uint64_t generation;
+	int rv;
+
+	if (!fw_data || !fw_data->p15_card || !p15_obj || !fw_obj ||
+			!fw_data->p15_card->card ||
+			fw_data->p15_card->card->type != SC_CARD_TYPE_EDO2)
+		return SC_ERROR_OBJECT_NOT_FOUND;
+	generation = sc_edo2_pace_generation(fw_data->p15_card->card);
+	if (!generation ||
+			!sc_pkcs15_edo2_is_identity_auth_key(fw_data->p15_card, p15_obj) ||
+			sc_edo2_pace_generation(fw_data->p15_card->card) != generation)
+		return SC_ERROR_OBJECT_NOT_FOUND;
+	rv = __pkcs15_create_prkey_object(fw_data, p15_obj, &any_obj);
+	if (rv != SC_SUCCESS)
+		return rv;
+	((struct pkcs15_prkey_object *)any_obj)->edo2_identity_pace_generation =
+			generation;
+	*fw_obj = any_obj;
+	return SC_SUCCESS;
+}
+
+static int
+pkcs15_edo2_identity_key_cache_valid(const struct pkcs15_prkey_object *prkey,
+		const struct sc_pkcs15_card *p15card)
+{
+	uint64_t generation;
+
+	if (!prkey || !p15card || !p15card->card ||
+			p15card->card->type != SC_CARD_TYPE_EDO2)
+		return 0;
+	generation = sc_edo2_pace_generation(p15card->card);
+	return generation != 0 &&
+			prkey->edo2_identity_pace_generation == generation;
+}
+
+#ifdef OPENSC_EDO2_PKCS11_TEST
+/* Test seam deliberately compiled only into the offline production-path test. */
+static struct pkcs15_fw_data edo2_pkcs11_test_fw_data;
+
+CK_RV
+sc_pkcs11_test_edo2_publish_pin1_after_can(struct sc_pkcs11_slot *bootstrap_slot,
+		struct sc_pkcs15_card *p15card)
+{
+	edo2_pkcs11_test_fw_data.p15_card = p15card;
+	bootstrap_slot->p11card->fws_data[bootstrap_slot->fw_data_idx] =
+			&edo2_pkcs11_test_fw_data;
+	return pkcs15_edo2_publish_pin1_after_can(bootstrap_slot,
+			&edo2_pkcs11_test_fw_data);
+}
+
+void
+sc_pkcs11_test_edo2_release_pin1_fixture(void)
+{
+	unsigned int i;
+	for (i = 0; i < edo2_pkcs11_test_fw_data.num_objects; i++) {
+		struct pkcs15_any_object *obj = edo2_pkcs11_test_fw_data.objects[i];
+		if (obj && obj->base.ops && obj->base.ops->release)
+			obj->base.ops->release(obj);
+		else if (obj)
+			__pkcs15_release_object(obj);
+	}
+	memset(&edo2_pkcs11_test_fw_data, 0, sizeof(edo2_pkcs11_test_fw_data));
+}
+
+int
+sc_pkcs11_test_pkcs15_login_has_discovery_work(
+		const struct sc_pkcs15_card *p15card,
+		const struct sc_pkcs15_object *last_object)
+{
+	return pkcs15_login_has_discovery_work(p15card, last_object);
+}
+
+unsigned int
+sc_pkcs11_test_pkcs15_login_discovery_class_mask(
+		const struct sc_pkcs15_card *p15card)
+{
+	return pkcs15_login_discovery_class_mask(p15card);
+}
+
+int
+sc_pkcs11_test_edo2_create_identity_private_key(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object *p15_obj)
+{
+	struct pkcs15_any_object *fw_obj = NULL;
+	int rv;
+
+	memset(&edo2_pkcs11_test_fw_data, 0, sizeof(edo2_pkcs11_test_fw_data));
+	edo2_pkcs11_test_fw_data.p15_card = p15card;
+	rv = pkcs15_edo2_create_identity_private_key(&edo2_pkcs11_test_fw_data,
+			p15_obj, &fw_obj);
+	if (rv == SC_SUCCESS)
+		pkcs15_bind_related_objects(&edo2_pkcs11_test_fw_data);
+	return rv;
+}
+
+int
+sc_pkcs11_test_edo2_identity_key_cache_valid(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object *p15_obj)
+{
+	unsigned int i;
+	if (!p15card || !p15_obj)
+		return 0;
+	for (i = 0; i < edo2_pkcs11_test_fw_data.num_objects; i++) {
+		struct pkcs15_any_object *obj = edo2_pkcs11_test_fw_data.objects[i];
+		if (obj && obj->p15_object == p15_obj && is_privkey(obj))
+			return pkcs15_edo2_identity_key_cache_valid(
+					(struct pkcs15_prkey_object *)obj, p15card);
+	}
+	return 0;
+}
+
+int
+sc_pkcs11_test_edo2_slot_has_p15_object(struct sc_pkcs11_slot *slot,
+		const struct sc_pkcs15_object *p15_obj)
+{
+	size_t i;
+	if (!slot || !p15_obj)
+		return 0;
+	for (i = 0; i < list_size(&slot->objects); i++) {
+		struct pkcs15_any_object *obj = list_get_at(&slot->objects, i);
+		if (obj && obj->p15_object == p15_obj)
+			return 1;
+	}
+	return 0;
+}
+#endif
+
+static CK_RV
+pkcs15_post_verify_discovery(struct sc_pkcs11_slot *slot,
+		struct pkcs15_fw_data *fw_data, struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_auth_info *pin_info)
+{
+	sc_pkcs15_object_t *p15_obj, *count_obj;
+	sc_pkcs15_search_key_t sk;
+	unsigned int p15_before = 0, p15_after = 0, fw_before;
+	unsigned int discovered = 0, added = 0, skipped_auth = 0;
+	int rc;
+
+	if (!slot || !fw_data || !p15card || !pin_info)
+		return CKR_ARGUMENTS_BAD;
+	p15_obj = p15card->obj_list;
+
+		sc_log(context, "Check if pkcs15 object list can be completed.");
+
+		/* A non-eDO2 token with no objects has nothing to discover. eDO2 is
+		 * different: its bootstrap bind can be empty before PACE, so continue
+		 * into the post-login search and PIN1 publication path. */
+		if (!pkcs15_login_has_discovery_work(p15card, p15_obj))
+			return CKR_OK;
+		if (!p15_obj && p15card->card &&
+				p15card->card->type == SC_CARD_TYPE_EDO2) {
+			pkcs11_edo2_safe_diagnostic("empty-bootstrap", 0, 0, 0);
+			sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL,
+				"eDO2 PKCS11 discovery stage=empty-bootstrap; continuing post-PACE bind");
+		}
+
+		/* Select last bootstrap object when one exists. An empty eDO2
+		 * bootstrap starts discovery from the head after the post-PACE bind. */
+		while (p15_obj && p15_obj->next)
+			p15_obj = p15_obj->next;
+		for (count_obj = p15card->obj_list; count_obj; count_obj = count_obj->next)
+			p15_before++;
+		fw_before = fw_data->num_objects;
+
+		/* Trigger enumeration of EF.XXX files */
+		memset(&sk, 0, sizeof(sk));
+		sk.class_mask = pkcs15_login_discovery_class_mask(p15card);
+		rc = sc_pkcs15_search_objects(p15card, &sk, NULL, 0);
+		/* The eDO2 bootstrap DF is replaced by a complete bind after PACE.
+		 * A failed bind clears PKCS#15 lists, including p15_obj captured
+		 * above. Never inspect that stale pointer or continue discovery. */
+		if (rc < 0 && p15card->card
+				&& p15card->card->type == SC_CARD_TYPE_EDO2) {
+			if (!p15card->obj_list && slot->fw_data)
+				slot_data(slot->fw_data)->auth_obj = NULL;
+			sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL,
+				"eDO2 PKCS11 discovery aborted after bind failure: rc=%d", rc);
+			return sc_to_cryptoki_error(rc, "C_Login");
+		}
+		for (count_obj = p15card->obj_list; count_obj; count_obj = count_obj->next)
+			p15_after++;
+		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2)
+			pkcs11_edo2_safe_diagnostic("pkcs15-discovery",
+					rc < 0 ? (long)rc : 0,
+					(unsigned long)p15_before, (unsigned long)p15_after);
+		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2)
+			sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL, "eDO2 PKCS11 discovery: search_rc=%d p15_before=%u p15_after=%u fw_before=%u",
+				rc, p15_before, p15_after, fw_before);
+
+		/* Iterate over newly discovered objects. If the pre-PACE list was
+		 * empty, all objects in the post-PACE list are new. */
+		count_obj = p15_obj ? p15_obj->next : p15card->obj_list;
+		while (count_obj) {
+			struct pkcs15_any_object *fw_obj;
+			int public_edo2_cert;
+			int create_rc;
+
+			p15_obj = count_obj;
+			count_obj = count_obj->next;
+			discovered++;
+
+			public_edo2_cert = sc_pkcs15_edo2_public_cert_after_pace(p15card, p15_obj);
+			if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2 &&
+					(p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK) ==
+					SC_PKCS15_TYPE_PRKEY) {
+				create_rc = pkcs15_edo2_create_identity_private_key(fw_data,
+						p15_obj, &fw_obj);
+				if (create_rc != SC_SUCCESS) {
+					skipped_auth++;
+					continue;
+				}
+				/* Retain the real identity key wrapper in framework data only.
+				 * It is published to PIN1 after auth_id matching, never to CAN. */
+				added++;
+				continue;
+			}
+			if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2)
+				sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL, "eDO2 PKCS11 candidate: class=%u private=%u auth_id_len=%lu auth_match=%u public_after_pace=%u",
+					p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK,
+					!!(p15_obj->flags & SC_PKCS15_CO_FLAG_PRIVATE),
+					(unsigned long)p15_obj->auth_id.len,
+					(unsigned int)sc_pkcs15_compare_id(&pin_info->auth_id, &p15_obj->auth_id),
+					(unsigned int)public_edo2_cert);
+			if (!pkcs11_edo2_can_discover(slot, p15_obj) ||
+					!sc_pkcs15_edo2_object_matches_login(p15card,
+						&pin_info->auth_id, p15_obj)) {
+				skipped_auth++;
+				continue;
+			}
+
+			switch (p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK) {
+			case SC_PKCS15_TYPE_PRKEY:
+				create_rc = __pkcs15_create_prkey_object(fw_data, p15_obj, &fw_obj); break;
+			case SC_PKCS15_TYPE_PUBKEY:
+				create_rc = __pkcs15_create_pubkey_object(fw_data, p15_obj, &fw_obj); break;
+			case SC_PKCS15_TYPE_CERT:
+				create_rc = __pkcs15_create_cert_object(fw_data, p15_obj, &fw_obj); break;
+			case SC_PKCS15_TYPE_DATA_OBJECT:
+				create_rc = __pkcs15_create_data_object(fw_data, p15_obj, &fw_obj); break;
+			default: continue;
+			}
+			if (create_rc != SC_SUCCESS) {
+				if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2)
+					sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL, "eDO2 PKCS11 object creation failed: type=%u rc=%d",
+						p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK, create_rc);
+				continue;
+			}
+
+			sc_log(context, "new object found: type=0x%03X", p15_obj->type);
+			pkcs15_add_object(slot, fw_obj, NULL);
+			added++;
+		}
+		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2 &&
+				slot->edo2_role == PKCS11_EDO2_ROLE_CAN)
+			pkcs15_bind_related_objects(fw_data);
+		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2)
+			sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL, "eDO2 PKCS11 discovery complete: discovered=%u added=%u auth_filtered=%u fw_after=%u",
+				discovered, added, skipped_auth, fw_data->num_objects);
+		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2 &&
+				slot->edo2_role == PKCS11_EDO2_ROLE_CAN) {
+			CK_RV pin_slot_rv = pkcs15_edo2_publish_pin1_after_can(slot, fw_data);
+		if (pin_slot_rv != CKR_OK)
+				return pin_slot_rv;
+		}
+	return CKR_OK;
+}
+
+static void
+pkcs15_edo2_hide_bootstrap_can_slot(struct sc_pkcs11_slot *slot)
+{
+	/* PKCS#11 cannot remove a slot after it has been enumerated. Keep the
+	 * reader slot stable but report it as empty after replacing the bootstrap
+	 * CAN token with the post-PACE PIN1 token. */
+	slot->slot_info.flags &= ~CKF_TOKEN_PRESENT;
+	memset(&slot->token_info, 0, sizeof(slot->token_info));
+	slot->edo2_pace_generation = 0;
+	slot->edo2_pin1_generation = 0;
+	slot->login_user = -1;
+}
+
+static CK_RV
+pkcs15_post_detect(struct sc_pkcs11_card *p11card)
+{
+	static const unsigned char emrtd_aid[] = {
+		0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01
+	};
+	struct sc_pkcs11_slot *bootstrap_slot = NULL;
+	struct sc_app_info *emrtd_app = NULL;
+	struct pkcs15_fw_data *fw_data;
+	struct sc_pkcs15_object *can_object;
+	struct sc_pkcs15_auth_info *can_info;
+	size_t i;
+	int configured = 0;
+	int rc;
+	CK_RV rv;
+
+	if (!p11card || !p11card->card ||
+			p11card->card->type != SC_CARD_TYPE_EDO2)
+		return CKR_OK;
+	for (i = 0; i < (size_t)p11card->card->app_count; i++) {
+		struct sc_app_info *app = p11card->card->app[i];
+		if (app && app->aid.len == sizeof(emrtd_aid) &&
+				memcmp(app->aid.value, emrtd_aid,
+					sizeof(emrtd_aid)) == 0) {
+			emrtd_app = app;
+			break;
+		}
+	}
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *candidate = list_get_at(&virtual_slots, i);
+		if (candidate && candidate->p11card == p11card &&
+				candidate->edo2_role == PKCS11_EDO2_ROLE_CAN) {
+			bootstrap_slot = candidate;
+			break;
+		}
+	}
+	if (!bootstrap_slot || !emrtd_app)
+		return CKR_OK;
+
+	/* This hook runs after all EF.DIR applications have been bound. */
+	fw_data = bootstrap_slot->fw_data_idx >= 0 &&
+			bootstrap_slot->fw_data_idx < SC_PKCS11_FRAMEWORK_DATA_MAX_NUM ?
+			p11card->fws_data[bootstrap_slot->fw_data_idx] : NULL;
+	can_object = slot_data_auth(bootstrap_slot->fw_data);
+	if (!fw_data || !fw_data->p15_card || !can_object || !can_object->data) {
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 configured PACE discovery stopped: bootstrap metadata missing");
+		return CKR_OK;
+	}
+	/* card_detect is reached under the PKCS#11 module lock for public API
+	 * enumeration. Claim IN_PROGRESS before calling the driver so another
+	 * detection path cannot launch a second PACE attempt for this reader. */
+	if (!sc_pkcs11_edo2_pace_try_begin(bootstrap_slot->reader))
+		return CKR_OK;
+	rc = sc_edo2_auto_pace_from_config_after_app(p11card->card, emrtd_app,
+			&configured);
+	sc_pkcs11_edo2_pace_try_complete(bootstrap_slot->reader, configured, rc);
+	if (!configured)
+		return CKR_OK;
+	if (rc != SC_SUCCESS) {
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 configured PACE failed safely: rc=%d", rc);
+		return CKR_OK;
+	}
+	can_info = can_object->data;
+	rv = pkcs15_post_verify_discovery(bootstrap_slot, fw_data,
+			fw_data->p15_card, can_info);
+	if (rv != CKR_OK) {
+		sc_debug(context, SC_LOG_DEBUG_NORMAL,
+			"eDO2 configured PACE discovery failed safely: rv=0x%lx", rv);
+		return CKR_OK;
+	}
+	/* The PIN1 token is public but unauthenticated: only its PACE generation
+	 * is recorded. C_Login(CKU_USER) remains the sole PIN1 authorization path. */
+	pkcs15_edo2_hide_bootstrap_can_slot(bootstrap_slot);
+	sc_debug(context, SC_LOG_DEBUG_NORMAL,
+		"eDO2 automatic PACE lifecycle: unauthenticated PIN1 token published");
+	return CKR_OK;
 }
 
 static CK_RV
@@ -1729,6 +2250,9 @@ pkcs15_create_tokens(struct sc_pkcs11_card *p11card, struct sc_app_info *app_inf
 			if (rv != CKR_OK)
 				return CKR_OK; /* no more slots available for this card */
 			islot->fw_data_idx = idx;
+			if (p11card->card->type == SC_CARD_TYPE_EDO2 &&
+					!strcmp(auths[i]->label, "CAN"))
+				islot->edo2_role = PKCS11_EDO2_ROLE_CAN;
 			_add_pin_related_objects(islot, auths[i], fw_data, NULL);
 
 			/* Get slot to which the public objects will be associated */
@@ -1778,7 +2302,6 @@ pkcs15_create_tokens(struct sc_pkcs11_card *p11card, struct sc_app_info *app_inf
 		sc_log(context, "Add public objects to slot %p", slot);
 		_add_public_objects(slot, fw_data);
 	}
-
 	sc_log(context, "All tokens created");
 	return CKR_OK;
 }
@@ -1814,6 +2337,21 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 	p15card = fw_data->p15_card;
 	if (!p15card)
 		return sc_to_cryptoki_error(SC_ERROR_INVALID_CARD, "C_Login");
+	if (pkcs11_edo2_slot(slot)) {
+		pkcs11_edo2_safe_diagnostic("pkcs15-login-enter", 0,
+				(unsigned long)slot->edo2_role, (unsigned long)userType);
+		if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 &&
+				!sc_edo2_pace_is_established(p15card->card)) {
+			pkcs11_edo2_safe_diagnostic("pin1-pace-precondition",
+					CKR_USER_NOT_LOGGED_IN, 0, 0);
+			return CKR_USER_NOT_LOGGED_IN;
+		}
+		if (slot->edo2_role == PKCS11_EDO2_ROLE_UNSET) {
+			pkcs11_edo2_safe_diagnostic("slot-role-precondition",
+					CKR_USER_PIN_NOT_INITIALIZED, 0, 0);
+			return CKR_USER_PIN_NOT_INITIALIZED;
+		}
+	}
 
 	sc_log(context, "pkcs15-login: userType 0x%lX, PIN length %li", userType, ulPinLen);
 	switch (userType) {
@@ -1915,59 +2453,27 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 		pin_info->auth_method = SC_AC_CONTEXT_SPECIFIC;
 		rc = sc_pkcs15_verify_pin(p15card, auth_object, pPin, ulPinLen);
 		pin_info->auth_method = auth_meth_saved;
-	} else
+	} else {
+		int pin_cache_enabled = p15card->opts.use_pin_cache;
+
+		/* PIN1 is a one-use authentication credential for this card session.
+		 * Do not let generic PKCS#15 cache it for later implicit VERIFY calls. */
+		if (!pkcs11_edo2_pin_cache_allowed(slot))
+			p15card->opts.use_pin_cache = 0;
 		rc = sc_pkcs15_verify_pin(p15card, auth_object, pPin, ulPinLen);
+		p15card->opts.use_pin_cache = pin_cache_enabled;
+	}
 
 	sc_log(context, "PKCS15 verify PIN returned %d", rc);
+	if (pkcs11_edo2_slot(slot))
+		pkcs11_edo2_safe_diagnostic(slot->edo2_role == PKCS11_EDO2_ROLE_CAN ?
+				"can-pace-verify" : "pin1-verify", rc, 0, 0);
 
 	if (rc != SC_SUCCESS)
-		return sc_to_cryptoki_error(rc, "C_Login");
+		return pkcs11_login_error(slot, rc);
 
-	if (userType == CKU_USER)   {
-		sc_pkcs15_object_t *p15_obj = p15card->obj_list;
-		sc_pkcs15_search_key_t sk;
-
-		sc_log(context, "Check if pkcs15 object list can be completed.");
-
-		/* Ensure non empty list */
-		if (p15_obj == NULL)
-			return CKR_OK;
-
-		/* Select last object in list */
-		while(p15_obj->next)
-			p15_obj = p15_obj->next;
-
-		/* Trigger enumeration of EF.XXX files */
-		memset(&sk, 0, sizeof(sk));
-		sk.class_mask = SC_PKCS15_SEARCH_CLASS_PRKEY | SC_PKCS15_SEARCH_CLASS_PUBKEY |
-				SC_PKCS15_SEARCH_CLASS_CERT  | SC_PKCS15_SEARCH_CLASS_DATA;
-		sc_pkcs15_search_objects(p15card, &sk, NULL, 0);
-
-		/* Iterate over newly discovered objects */
-		while(p15_obj->next) {
-			struct pkcs15_any_object *fw_obj;
-
-			p15_obj = p15_obj->next;
-
-			if (!sc_pkcs15_compare_id(&pin_info->auth_id, &p15_obj->auth_id))
-				continue;
-
-			switch (p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK) {
-			case SC_PKCS15_TYPE_PRKEY:
-				__pkcs15_create_prkey_object(fw_data, p15_obj, &fw_obj); break;
-			case SC_PKCS15_TYPE_PUBKEY:
-				__pkcs15_create_pubkey_object(fw_data, p15_obj, &fw_obj); break;
-			case SC_PKCS15_TYPE_CERT:
-				__pkcs15_create_cert_object(fw_data, p15_obj, &fw_obj); break;
-			case SC_PKCS15_TYPE_DATA_OBJECT:
-				__pkcs15_create_data_object(fw_data, p15_obj, &fw_obj); break;
-			default: continue;
-			}
-
-			sc_log(context, "new object found: type=0x%03X", p15_obj->type);
-			pkcs15_add_object(slot, fw_obj, NULL);
-		}
-	}
+	if (userType == CKU_USER)
+		return pkcs15_post_verify_discovery(slot, fw_data, p15card, pin_info);
 
 	return CKR_OK;
 }
@@ -3751,7 +4257,8 @@ struct sc_pkcs11_framework_ops framework_pkcs15 = {
 	NULL,
 	NULL,
 #endif
-	pkcs15_get_random
+	pkcs15_get_random,
+	pkcs15_post_detect
 };
 
 
@@ -4355,6 +4862,15 @@ pkcs15_prkey_sign(struct sc_pkcs11_session *session, void *obj,
 		return sc_to_cryptoki_error(SC_ERROR_INTERNAL, "C_Sign");
 	if (!fw_data->p15_card)
 		return sc_to_cryptoki_error(SC_ERROR_INVALID_CARD, "C_Sign");
+	if (pkcs11_edo2_slot(session->slot)) {
+		if (session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 ||
+				session->slot->login_user != CKU_USER ||
+				!pkcs11_edo2_authenticated(session->slot))
+			return CKR_USER_NOT_LOGGED_IN;
+		if (!pkcs15_edo2_identity_key_cache_valid(prkey,
+				fw_data->p15_card))
+			return CKR_KEY_FUNCTION_NOT_PERMITTED;
+	}
 
 	/* See which of the alternative keys supports signing */
 	while (prkey && !(prkey->prv_info->usage & sign_flags))
@@ -5097,10 +5613,8 @@ pkcs15_pubkey_get_attribute(struct sc_pkcs11_session *session, void *object, CK_
 	case CKA_VERIFY:
 	case CKA_VERIFY_RECOVER:
 	case CKA_DERIVE:
-		if (pubkey->pub_info)
-			return get_usage_bit(pubkey->pub_info->usage, attr);
-		else
-			return get_usage_bit(SC_PKCS15_PRKEY_USAGE_ENCRYPT |SC_PKCS15_PRKEY_USAGE_VERIFY | SC_PKCS15_PRKEY_USAGE_VERIFYRECOVER, attr);
+		return get_usage_bit(pkcs11_public_key_usage(p11card, pubkey->pub_info,
+				pubkey->pub_data, cert ? cert->cert_data : NULL, context), attr);
 	case CKA_MODULUS:
 		return get_modulus(pubkey->pub_data, attr);
 	case CKA_MODULUS_BITS:
@@ -6623,7 +7137,13 @@ register_mechanisms(struct sc_pkcs11_card *p11card)
 	 * if (ec_flags & SC_ALGORITHM_ECDSA_RAW)
 	 * Card driver driver should not have to specify SC_ALGORITHM_ECDSA_RAW
 	 */
-	if (ec_found) {
+	if (card->type == SC_CARD_TYPE_EDO2) {
+#ifdef ENABLE_OPENSSL
+		rc = sc_pkcs11_register_edo2_ecdsa_mechanisms(p11card);
+		if (rc != CKR_OK)
+			return rc;
+#endif
+	} else if (ec_found) {
 		rc = register_ec_mechanisms(p11card, ec_flags, ec_ext_flags, ec_min_key_size, ec_max_key_size);
 		if (rc != CKR_OK)
 			return rc;

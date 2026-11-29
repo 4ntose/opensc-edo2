@@ -62,6 +62,9 @@ void sc_copy_asn1_entry(const struct sc_asn1_entry *src,
 /* DER tag and length parsing */
 int sc_asn1_decode(struct sc_context *ctx, struct sc_asn1_entry *asn1,
 		   const u8 *in, size_t len, const u8 **newp, size_t *left);
+/* Decode without logging ASN.1 payloads; report field bounds on overflow. */
+int sc_asn1_decode_safe(struct sc_context *ctx, struct sc_asn1_entry *asn1,
+		   const u8 *in, size_t len, const u8 **newp, size_t *left);
 int sc_asn1_decode_choice(struct sc_context *ctx, struct sc_asn1_entry *asn1,
 		   const u8 *in, size_t len, const u8 **newp, size_t *left);
 int sc_asn1_encode(struct sc_context *ctx, const struct sc_asn1_entry *asn1,

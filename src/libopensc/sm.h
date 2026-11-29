@@ -46,6 +46,11 @@ extern "C" {
 /** use SM for all commands */
 #define SM_MODE_TRANSMIT	0x200
 
+/* Internal sm_context flags used to opt a driver into fail-closed SM. */
+#define SC_SM_FLAGS_FAIL_CLOSED	0x80000000U
+#define SC_SM_FLAGS_REQUIRED	0x40000000U
+#define SC_SM_FLAGS_FAILED	0x20000000U
+
 #define SM_CMD_INITIALIZE		0x10
 #define SM_CMD_MUTUAL_AUTHENTICATION	0x20
 #define SM_CMD_RSA			0x100

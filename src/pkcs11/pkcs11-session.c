@@ -26,12 +26,14 @@
 #include <string.h>
 
 #include "sc-pkcs11.h"
+#include "edo2-session.h"
 
 CK_RV get_session(CK_SESSION_HANDLE hSession, struct sc_pkcs11_session **session)
 {
 	*session = list_seek(&sessions, &hSession);
 	if (!*session)
 		return CKR_SESSION_HANDLE_INVALID;
+	pkcs11_edo2_sync((*session)->slot, &sessions);
 	return CKR_OK;
 }
 
@@ -118,7 +120,15 @@ static CK_RV sc_pkcs11_close_session(CK_SESSION_HANDLE hSession)
 	slot->nsessions--;
 	if (slot->nsessions == 0 && slot->login_user >= 0) {
 		slot->login_user = -1;
-		if (sc_pkcs11_conf.atomic)
+		if (pkcs11_edo2_slot(slot)) {
+			pkcs11_edo2_logout(slot, &sessions);
+			/* The PKCS#15 logout hook clears credential caches. Its OpenSC
+			 * implementation is software-only; PACE teardown above owns the
+			 * eDO2 card security state. */
+			if (slot->p11card && slot->p11card->framework &&
+					slot->p11card->framework->logout)
+				slot->p11card->framework->logout(slot);
+		} else if (sc_pkcs11_conf.atomic)
 			pop_all_login_states(slot);
 		else {
 			if (slot->p11card == NULL)
@@ -264,11 +274,9 @@ CK_RV C_GetSessionInfo(CK_SESSION_HANDLE hSession,	/* the session's handle */
 
 	sc_log(context, "C_GetSessionInfo(hSession:0x%lx)", hSession);
 
-	session = list_seek(&sessions, &hSession);
-	if (!session) {
-		rv = CKR_SESSION_HANDLE_INVALID;
+	rv = get_session(hSession, &session);
+	if (rv != CKR_OK)
 		goto out;
-	}
 
 	sc_log(context, "C_GetSessionInfo(slot:0x%lx)", session->slot->id);
 	pInfo->slotID = session->slot->id;
@@ -279,14 +287,19 @@ CK_RV C_GetSessionInfo(CK_SESSION_HANDLE hSession,	/* the session's handle */
 	card_status = slot_get_card_state(slot);
 	if (!(card_status & SC_READER_CARD_PRESENT) || card_status & SC_READER_CARD_CHANGED) {
 		/* Card was removed or reinserted, invalidate all sessions */
-		slot->login_user = -1;
+		if (pkcs11_edo2_slot(slot))
+			pkcs11_edo2_logout(slot, &sessions);
+		else
+			slot->login_user = -1;
 		sc_pkcs11_close_all_sessions(session->slot->id);
 		rv = CKR_SESSION_HANDLE_INVALID;
 		goto out;
 	}
 
 	/* Check whether the user is logged in the card */
-	logged_out = (slot_get_logged_in_state(slot) & SC_PIN_STATE_LOGGED_OUT);
+	pkcs11_edo2_sync(slot, &sessions);
+	logged_out = pkcs11_edo2_slot(slot) ? !pkcs11_edo2_authenticated(slot) :
+		(slot_get_logged_in_state(slot) & SC_PIN_STATE_LOGGED_OUT);
 	if (slot->login_user == CKU_SO && !logged_out) {
 		pInfo->state = CKS_RW_SO_FUNCTIONS;
 	} else if ((slot->login_user == CKU_USER && !logged_out) || !(slot->token_info.flags & CKF_LOGIN_REQUIRED)) {
@@ -329,8 +342,8 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 	      CK_ULONG ulPinLen)
 {				/* the length of the PIN */
 	CK_RV rv;
-	struct sc_pkcs11_session *session;
-	struct sc_pkcs11_slot *slot;
+	struct sc_pkcs11_session *session = NULL;
+	struct sc_pkcs11_slot *slot = NULL;
 
 	if (pPin == NULL_PTR && ulPinLen > 0)
 		return CKR_ARGUMENTS_BAD;
@@ -343,15 +356,21 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 		rv = CKR_USER_TYPE_INVALID;
 		goto out;
 	}
-	session = list_seek(&sessions, &hSession);
-	if (!session) {
-		rv = CKR_SESSION_HANDLE_INVALID;
+	rv = get_session(hSession, &session);
+	if (rv != CKR_OK)
 		goto out;
-	}
 
 	sc_log(context, "C_Login(0x%lx, %lu)", hSession, userType);
 
 	slot = session->slot;
+	if (pkcs11_edo2_slot(slot))
+		pkcs11_edo2_safe_diagnostic("c-login-entry", 0,
+				(unsigned long)slot->edo2_role, (unsigned long)userType);
+	if (pkcs11_edo2_slot(slot) && userType != CKU_USER) {
+		rv = userType == CKU_CONTEXT_SPECIFIC ?
+			CKR_OPERATION_NOT_INITIALIZED : CKR_USER_TYPE_INVALID;
+		goto out;
+	}
 
 	if (!(slot->token_info.flags & CKF_USER_PIN_INITIALIZED) && userType == CKU_USER) {
 		rv = CKR_USER_PIN_NOT_INITIALIZED;
@@ -381,22 +400,46 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 		}
 
 		rv = restore_login_state(slot);
+		if (pkcs11_edo2_slot(slot))
+			pkcs11_edo2_safe_diagnostic("restore-login-state", (long)rv, 0, 0);
 		if (rv == CKR_OK) {
 			sc_log(context, "C_Login() userType %li", userType);
-			if (slot->p11card == NULL)
-				return CKR_TOKEN_NOT_RECOGNIZED;
+			if (slot->p11card == NULL) {
+				rv = CKR_TOKEN_NOT_RECOGNIZED;
+				goto out;
+			}
 			rv = slot->p11card->framework->login(slot, userType, pPin, ulPinLen);
+			if (pkcs11_edo2_slot(slot))
+				pkcs11_edo2_safe_diagnostic("framework-login", (long)rv, 0, 0);
 			sc_log(context, "fLogin() rv %li", rv);
 		}
-		if (rv == CKR_OK)
-			rv = push_login_state(slot, userType, pPin, ulPinLen);
 		if (rv == CKR_OK) {
+			rv = pkcs11_edo2_slot(slot) ? pkcs11_edo2_record_login(slot) :
+				push_login_state(slot, userType, pPin, ulPinLen);
+			if (pkcs11_edo2_slot(slot))
+				pkcs11_edo2_safe_diagnostic("record-login-state", (long)rv, 0, 0);
+		}
+		if (rv == CKR_OK)
 			slot->login_user = (int) userType;
+		else if (pkcs11_edo2_slot(slot)) {
+			if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1)
+				pkcs11_edo2_failed_pin1(slot, &sessions);
+			else {
+				pkcs11_edo2_logout(slot, &sessions);
+				/* A CAN login may have established PACE before a later
+				 * framework step (such as PIN1 slot publication) failed.
+				 * Clear PKCS#15 credential caches as well as the channel. */
+				if (slot->p11card && slot->p11card->framework &&
+						slot->p11card->framework->logout)
+					slot->p11card->framework->logout(slot);
+			}
 		}
 		rv = reset_login_state(slot, rv);
 	}
 
 out:
+	if (slot && pkcs11_edo2_slot(slot))
+		pkcs11_edo2_safe_diagnostic("c-login-return", (long)rv, 0, 0);
 	sc_pkcs11_unlock();
 	return rv;
 }
@@ -422,11 +465,9 @@ CK_RV C_Logout(CK_SESSION_HANDLE hSession)
 	if (rv != CKR_OK)
 		return rv;
 
-	session = list_seek(&sessions, &hSession);
-	if (!session) {
-		rv = CKR_SESSION_HANDLE_INVALID;
+	rv = get_session(hSession, &session);
+	if (rv != CKR_OK)
 		goto out;
-	}
 
 	sc_log(context, "C_Logout(hSession:0x%lx)", hSession);
 
@@ -434,11 +475,20 @@ CK_RV C_Logout(CK_SESSION_HANDLE hSession)
 
 	if (slot->login_user >= 0) {
 		slot->login_user = -1;
-		if (sc_pkcs11_conf.atomic)
+		if (pkcs11_edo2_slot(slot)) {
+			pkcs11_edo2_logout(slot, &sessions);
+			/* Clear PKCS#15 credential caches without taking ownership of
+			 * PACE teardown or sending a card logout command. */
+			if (slot->p11card && slot->p11card->framework &&
+					slot->p11card->framework->logout)
+				rv = slot->p11card->framework->logout(slot);
+		} else if (sc_pkcs11_conf.atomic)
 			pop_all_login_states(slot);
 		else {
-			if (!slot->p11card)
-				return CKR_TOKEN_NOT_RECOGNIZED;
+			if (!slot->p11card) {
+				rv = CKR_TOKEN_NOT_RECOGNIZED;
+				goto out;
+			}
 			rv = slot->p11card->framework->logout(slot);
 		}
 	} else

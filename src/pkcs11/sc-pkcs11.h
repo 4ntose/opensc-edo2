@@ -22,6 +22,7 @@
 #define __sc_pkcs11_h__
 
 #include "config.h"
+#include <stdint.h>
 
 #include "libopensc/opensc.h"
 #include "libopensc/pkcs15.h"
@@ -179,6 +180,9 @@ struct sc_pkcs11_framework_ops {
 				CK_OBJECT_HANDLE_PTR, CK_OBJECT_HANDLE_PTR);
 	CK_RV (*get_random)(struct sc_pkcs11_slot *,
 				CK_BYTE_PTR, CK_ULONG);
+	/* Optional hook run once after all applications on a newly detected card
+	 * have been bound and their tokens created, before enumeration returns. */
+	CK_RV (*post_detect)(struct sc_pkcs11_card *);
 };
 
 /*
@@ -212,9 +216,21 @@ struct sc_pkcs11_card {
  * visibility to the application */
 #define SC_PKCS11_SLOT_FLAG_SEEN 1
 
+/* Automatic configured-CAN PACE policy. */
+enum sc_pkcs11_edo2_pace_state {
+	SC_PKCS11_EDO2_PACE_NOT_ATTEMPTED = 0,
+	SC_PKCS11_EDO2_PACE_IN_PROGRESS,
+	SC_PKCS11_EDO2_PACE_SUCCEEDED,
+	SC_PKCS11_EDO2_PACE_FAILED
+};
+
 struct sc_pkcs11_slot {
 	CK_SLOT_ID id;			/* ID of the slot */
 	int login_user;			/* Currently logged in user */
+	uint64_t edo2_pace_generation;	/* Generation authenticated in this slot. */
+	uint64_t edo2_pin1_generation;	/* PIN1 authorization generation for eDO2. */
+	unsigned int edo2_role;		/* eDO2 logical token role, otherwise zero. */
+	enum sc_pkcs11_edo2_pace_state edo2_auto_pace_state; /* reader-scoped. */
 	CK_SLOT_INFO slot_info;		/* Slot specific information (information about reader) */
 	CK_TOKEN_INFO token_info;	/* Token specific information (information about card) */
 	sc_reader_t *reader;		/* same as card->reader if there's a card present */
@@ -232,6 +248,14 @@ struct sc_pkcs11_slot {
 	struct pkcs15_any_object *profile; /* keeps track of the profile object */
 };
 typedef struct sc_pkcs11_slot sc_pkcs11_slot_t;
+
+/* Access is serialized by the PKCS#11 module lock; state is mirrored to all
+ * virtual slots for the reader. */
+int sc_pkcs11_edo2_pace_try_begin(sc_reader_t *reader);
+void sc_pkcs11_edo2_pace_try_complete(sc_reader_t *reader,
+		int configured, int result);
+void sc_pkcs11_edo2_pace_confirm_absence(sc_reader_t *reader);
+void sc_pkcs11_edo2_pace_confirm_generation(sc_reader_t *reader);
 
 #define SC_LOG_RV(fmt, rv)\
 do {\
@@ -510,6 +534,7 @@ void sc_pkcs11_release_operation(sc_pkcs11_operation_t **);
 CK_RV sc_pkcs11_register_generic_mechanisms(struct sc_pkcs11_card *);
 #ifdef ENABLE_OPENSSL
 void sc_pkcs11_register_openssl_mechanisms(struct sc_pkcs11_card *);
+CK_RV sc_pkcs11_register_edo2_ecdsa_mechanisms(struct sc_pkcs11_card *);
 #endif
 CK_RV sc_pkcs11_register_sign_and_hash_mechanism(struct sc_pkcs11_card *,
 				CK_MECHANISM_TYPE, CK_MECHANISM_TYPE,

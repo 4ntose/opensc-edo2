@@ -1,57 +1,97 @@
-# OpenSC documentation
+# OpenSC-eDO2
 
-Manual pages for the
-[OpenSC command line tools](https://htmlpreview.github.io/?https://github.com/OpenSC/OpenSC/blob/master/doc/tools/tools.html)
-as well as for the
-[OpenSC configuration files](https://htmlpreview.github.io/?https://github.com/OpenSC/OpenSC/blob/master/doc/files/files.html)
-are available online and typically distributed along with your installation.
+[Polska wersja dokumentacji](README.pl.md)
 
-The [OpenSC Wiki](https://github.com/OpenSC/OpenSC/wiki) includes, among others, information for:
- * [Windows Quick Start](https://github.com/OpenSC/OpenSC/wiki/Windows-Quick-Start)
- * [macOS Quick Start](https://github.com/OpenSC/OpenSC/wiki/macOS-Quick-Start)
- * [Compiling and Installing on Unix flavors](https://github.com/OpenSC/OpenSC/wiki/Compiling-and-Installing-on-Unix-flavors)
- * [Frequently Asked Questions](https://github.com/OpenSC/OpenSC/wiki/Frequently-Asked-Questions)
- * More user and developer provided documentation
+Experimental support for the Polish electronic identity card (e-Dowód 2.1) on Linux, based on [OpenSC 0.27.1](https://github.com/OpenSC/OpenSC/tree/0.27.1).
 
-# Downloads
+**Status:** development preview, targeting v0.1.0. This is an independent project, not an official release of OpenSC or the Polish government.
 
-## Latest release
+## Features
 
-The [latest stable version of OpenSC](https://github.com/OpenSC/OpenSC/releases/latest) is available on Github.  It is available as
+- Dedicated `edo2` card driver alongside the existing `edo` driver.
+- CAN-based PACE and mandatory Secure Messaging for protected PIN1 and signing operations.
+- PIN1 authentication and PKCS#11 certificate/key discovery.
+- ECDSA signing with a P-384 key, including SHA-256 TLS client authentication.
+- Optional automatic PACE with a configured CAN and exact reader name.
+- Session lifecycle tracking and safeguards against automatic retries of sensitive authentication commands.
 
- * Windows installer for Intel 64 bit and 32 bit programs (`OpenSC*_x64.msi` and `OpenSC*_x86.msi`) and Arm
-   (`OpenSC*_arm64.msi`)
- * macOS installer (`OpenSC*.dmg`)
- * Source code distribution (`opensc*.tar.gz`)
+The development implementation has been tested with a Polish e-Dowód and a REINER SCT cyberJack RFID basis reader, including Firefox client authentication. The clean publication tree has passed compilation and 34 automated tests on Debian 13. `make distcheck` also completed successfully, with one upstream thread test skipped. Hardware validation of this publication tree on a separate notebook is pending.
 
-## Nightly build
+## Build on Debian 13
 
-The latest source code is available through [GitHub](https://github.com/OpenSC/OpenSC/archive/master.zip).
-Nightly builds are available by their git hash in branches of [OpenSC/Nightly](https://github.com/OpenSC/Nightly).
+Install the build tools and dependencies (additional optional dependencies may be needed):
 
+```sh
+sudo apt update
+sudo apt install git build-essential autoconf automake libtool pkg-config \
+    libssl-dev libpcsclite-dev libeac-dev zlib1g-dev libreadline-dev \
+    libglib2.0-dev libcmocka-dev pcscd pcsc-tools libccid
+```
 
-# Build and testing status
+```sh
+git clone https://github.com/4ntose/opensc-edo2.git
+cd opensc-edo2
+./bootstrap
+./configure --enable-openpace --enable-sm CFLAGS="-g -O2"
+make -j"$(nproc)"
+make check
+```
 
-[![Linux build](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml)
-[![Windows build](https://github.com/OpenSC/OpenSC/actions/workflows/windows.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/windows.yml)
-[![OSX build](https://github.com/OpenSC/OpenSC/actions/workflows/macos.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/macos.yml)
-[![AppVeyor CI Build Status](https://ci.appveyor.com/api/projects/status/github/OpenSC/OpenSC?branch=master&svg=true)](https://ci.appveyor.com/project/frankmorgner/opensc/branch/master)
-[![Coverity Scan Status](https://scan.coverity.com/projects/4026/badge.svg)](https://scan.coverity.com/projects/4026)
-[![CodeQL](https://github.com/OpenSC/OpenSC/actions/workflows/codeql.yml/badge.svg?event=push)](https://github.com/OpenSC/OpenSC/actions/workflows/codeql.yml)
-[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/opensc.svg)](https://bugs.chromium.org/p/oss-fuzz/issues/list?sort=-opened&can=1&q=proj:opensc)
-[![CII Best Practices](https://bestpractices.coreinfrastructure.org/projects/3908/badge)](https://bestpractices.coreinfrastructure.org/projects/3908)
+Check that the configuration summary enables OpenPACE, Secure Messaging, OpenSSL and PC/SC. A compatible reader driver is required; consult the reader vendor if PC/SC does not detect it.
 
-Build and test status of specific cards:
+```sh
+./src/tools/opensc-tool --list-drivers | grep -i edo
+ldd src/pkcs11/.libs/opensc-pkcs11.so
+```
 
-| Cards                                                               | Status                                                                                                                            |
-|----------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------|
-| CAC                                                                 | [![CAC](https://gitlab.com/redhat-crypto/OpenSC/badges/cac/pipeline.svg)](https://gitlab.com/redhat-crypto/OpenSC/pipelines)      |
-| [virt_CACard](https://github.com/Jakuje/virt_cacard)                | [![virt_CACard](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| [Coolkey](https://github.com/dogtagpki/coolkey/tree/master/applet)  | [![Coolkey](https://gitlab.com/redhat-crypto/OpenSC/badges/coolkey/pipeline.svg)](https://gitlab.com/redhat-crypto/OpenSC/pipelines) |
-| [PivApplet](https://github.com/arekinath/PivApplet)                 | [![PIV](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| [OpenPGP Applet](https://github.com/Yubico/ykneo-openpgp/)          | [![OpenPGP](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| [GidsApplet](https://github.com/vletoux/GidsApplet/)                | [![GIDS](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| [IsoApplet](https://github.com/philipWendland/IsoApplet/)           | [![IsoApplet](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| [OsEID (MyEID)](https://sourceforge.net/projects/oseid/)            | [![OsEID (MyEID)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml/badge.svg)](https://github.com/OpenSC/OpenSC/actions/workflows/linux.yml) |
-| SmartCardHSM                                                        | [![SmartCardHSM](https://gitlab.com/redhat-crypto/OpenSC/badges/sc-hsm/pipeline.svg)](https://gitlab.com/redhat-crypto/OpenSC/pipelines) |
-| ePass2003                                                           | [![ePass2003](https://gitlab.com/redhat-crypto/OpenSC/badges/epass2003/pipeline.svg)](https://gitlab.com/redhat-crypto/OpenSC/pipelines) |
+The PKCS#11 module is `src/pkcs11/.libs/opensc-pkcs11.so`. Verify that `ldd` resolves `libopensc.so.13` from this build tree. No system-wide installation is required for initial testing.
+
+## Optional automatic PACE
+
+Create a private configuration file:
+
+```sh
+install -d -m 700 ~/.config/opensc-edo2
+install -m 600 etc/opensc.conf.example ~/.config/opensc-edo2/opensc.conf
+```
+
+Edit the existing `card_driver edo2` block inside `app default`:
+
+```text
+card_driver edo2 {
+    can = "<SIX_DIGIT_CAN>";
+    reader = "REINER SCT cyberJack RFID basis 00 00";
+}
+```
+
+Replace the placeholder locally with your own six-digit CAN and use the exact name reported by `./src/tools/opensc-tool --list-readers`. Preserve leading zeroes. Do not commit this configuration file. Automatic PACE is optional and disabled by default. The CAN is stored in plaintext; file permissions do not encrypt it, and matching a reader does not identify a particular card.
+
+## Firefox (experimental)
+
+Close other applications accessing the card, including other browsers and official e-Dowód middleware. Use a separate Firefox test profile and avoid loading competing OpenSC modules in that profile.
+
+From the build directory, launch Firefox after closing existing Firefox instances:
+
+```sh
+export OPENSC_CONF="$HOME/.config/opensc-edo2/opensc.conf"
+firefox --no-remote -P
+```
+
+In the test profile, open Settings → Privacy & Security → Certificates → Security Devices → Load. Enter `OpenSC-eDO2` as the module name and the absolute path to the built `src/pkcs11/.libs/opensc-pkcs11.so` as the module filename. Use a trusted service requiring e-Dowód client authentication to test PIN1. Stop if authentication fails unexpectedly; do not repeatedly enter credentials.
+
+## Limitations and safety
+
+- Experimental software; not recommended for production or critical authentication workflows.
+- PIN1 and identity authentication are the current focus. PIN2, personal signature workflows and qualified signatures are not claimed as supported.
+- Compatibility with all card generations, readers, distributions and applications has not been established.
+- A full cryptographic/security audit and regression testing of other OpenSC card drivers remain pending.
+- Some diagnostic paths temporarily raise logging levels; optional PKCS#11 diagnostics write to standard output. Improvements are planned.
+- Incorrect CAN/PIN attempts may affect card access. Never share credentials, personal certificates or unredacted diagnostic logs in issues.
+
+## License and credits
+
+The project builds on OpenSC and retains its upstream history, licenses and copyright notices. New eDO2 source files are marked LGPL-2.1-or-later; see [COPYING](COPYING) and individual source headers.
+
+Project maintainer: Marcin Antos ([@4ntose](https://github.com/4ntose)). Thanks to the OpenSC contributors, including Piotr Majkrzak and Juha Yrjölä for the eDO and ISO7816 driver foundations.
+
+Upstream: https://github.com/OpenSC/OpenSC

@@ -444,6 +444,13 @@ int sc_reset(sc_card_t *card, int do_cold_reset)
 		return r;
 
 	r = card->reader->ops->reset(card->reader, do_cold_reset);
+	if (r == SC_SUCCESS && card->reset_callback)
+		card->reset_callback(card);
+#ifdef ENABLE_SM
+	if (r == SC_SUCCESS) {
+		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
+	}
+#endif
 
 	r2 = sc_mutex_unlock(card->ctx, card->mutex);
 	if (r2 != SC_SUCCESS) {
@@ -491,6 +498,7 @@ int sc_lock(sc_card_t *card)
 
 	if (r == 0 && was_reset > 0) {
 #ifdef ENABLE_SM
+		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
 		if (card->sm_ctx.ops.open)
 			card->sm_ctx.ops.open(card);
 #endif
@@ -822,6 +830,9 @@ int sc_select_file(sc_card_t *card, const sc_path_t *in_path,  sc_file_t **file)
 	if (card == NULL || in_path == NULL) {
 		return SC_ERROR_INVALID_ARGUMENTS;
 	}
+	/* Validate fixed-size fields before sc_path_print() iterates over them. */
+	if (in_path->len > SC_MAX_PATH_SIZE || in_path->aid.len > SC_MAX_AID_SIZE)
+		return SC_ERROR_INVALID_ARGUMENTS;
 
 	r = sc_path_print(pbuf, sizeof(pbuf), in_path);
 	if (r != SC_SUCCESS)
@@ -834,9 +845,6 @@ int sc_select_file(sc_card_t *card, const sc_path_t *in_path,  sc_file_t **file)
 		*file = NULL;
 
 	sc_log(card->ctx, "called; type=%d, path=%s", in_path->type, pbuf);
-	if (in_path->len > SC_MAX_PATH_SIZE)
-		LOG_FUNC_RETURN(card->ctx, SC_ERROR_INVALID_ARGUMENTS);
-
 	if (in_path->type == SC_PATH_TYPE_PATH) {
 		/* Perform a sanity check */
 		size_t i;

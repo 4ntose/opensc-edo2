@@ -45,6 +45,7 @@ extern "C" {
 #define SC_ERROR_READER_DETACHED		-1114
 #define SC_ERROR_READER_REATTACHED		-1115
 #define SC_ERROR_READER_LOCKED			-1116
+#define SC_ERROR_CARD_RESET_REQUIRED		-1117
 
 /* Resulting from a card command or related to the card*/
 #define SC_ERROR_CARD_CMD_FAILED		-1200

@@ -20,11 +20,13 @@
 
 #include "config.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/constant-time.h"
 #include "sc-pkcs11.h"
+#include "edo2-session.h"
 
 #define DUMP_TEMPLATE_MAX	32
 
@@ -40,6 +42,35 @@ static struct sc_to_cryptoki_error_conversion sc_to_cryptoki_error_map[]  = {
 	{ "C_Decrypt",		SC_ERROR_NOT_ALLOWED,		CKR_FUNCTION_FAILED},
 	{NULL, 0, 0}
 };
+
+void
+pkcs11_edo2_safe_diagnostic(const char *stage, long result,
+		unsigned long count_a, unsigned long count_b)
+{
+	static char last_ok[48] = "none";
+	static char first_error[48] = "none";
+	static long first_error_result;
+	const char *enabled = getenv("OPENSC_EDO2_SAFE_DIAGNOSTICS");
+
+	if (!enabled || strcmp(enabled, "1") != 0 || !stage)
+		return;
+	if (strcmp(stage, "c-login-entry") == 0) {
+		strcpy(last_ok, "none");
+		strcpy(first_error, "none");
+		first_error_result = 0;
+	}
+	if (result == 0) {
+		snprintf(last_ok, sizeof(last_ok), "%s", stage);
+	} else if (strcmp(first_error, "none") == 0) {
+		snprintf(first_error, sizeof(first_error), "%s", stage);
+		first_error_result = result;
+	}
+	fprintf(stdout,
+			"eDO2 safe diagnostic: stage=%s result=%ld last_ok=%s first_error=%s first_error_result=%ld count_a=%lu count_b=%lu\n",
+			stage, result, last_ok, first_error, first_error_result,
+			count_a, count_b);
+	fflush(stdout);
+}
 
 
 void strcpy_bp(u8 * dst, const char *src, size_t dstsize)
@@ -150,7 +181,7 @@ CK_RV restore_login_state(struct sc_pkcs11_slot *slot)
 {
 	CK_RV r = CKR_OK;
 
-	if (sc_pkcs11_conf.atomic && slot) {
+	if (sc_pkcs11_conf.atomic && slot && !pkcs11_edo2_slot(slot)) {
 		if (list_iterator_start(&slot->logins)) {
 			struct sc_pkcs11_login *login = list_iterator_next(&slot->logins);
 			while (login && slot->p11card && slot->p11card->framework) {
@@ -169,6 +200,11 @@ CK_RV restore_login_state(struct sc_pkcs11_slot *slot)
 
 CK_RV reset_login_state(struct sc_pkcs11_slot *slot, CK_RV rv)
 {
+	if (pkcs11_edo2_slot(slot)) {
+		pkcs11_edo2_sync(slot, &sessions);
+		return rv;
+	}
+
 	if (slot) {
 		if (sc_pkcs11_conf.atomic
 				&& slot->p11card && slot->p11card->framework) {
@@ -190,7 +226,7 @@ CK_RV push_login_state(struct sc_pkcs11_slot *slot,
 	CK_RV r = CKR_HOST_MEMORY;
 	struct sc_pkcs11_login *login = NULL;
 
-	if (!sc_pkcs11_conf.atomic || !slot) {
+	if (!sc_pkcs11_conf.atomic || !slot || pkcs11_edo2_slot(slot)) {
 		return CKR_OK;
 	}
 
