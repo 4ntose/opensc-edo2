@@ -618,6 +618,9 @@ sc_pkcs11_signature_size(sc_pkcs11_operation_t *operation, CK_ULONG_PTR pLength)
 	CK_ATTRIBUTE attr_key_type = { CKA_KEY_TYPE, &key_type, sizeof(key_type) };
 	CK_RV rv;
 
+	if (!pLength)
+		return CKR_ARGUMENTS_BAD;
+	*pLength = 0;
 	key = ((struct operation_data *)operation->priv_data)->key;
 	/*
 	 * EC and GOSTR do not have CKA_MODULUS_BITS attribute.
@@ -651,6 +654,16 @@ sc_pkcs11_signature_size(sc_pkcs11_operation_t *operation, CK_ULONG_PTR pLength)
 				rv = CKR_MECHANISM_INVALID;
 		}
 	}
+	/* Attribute providers must not be able to turn an unwritten output value
+	 * into a huge (or zero) signature buffer request. */
+	if (rv == CKR_OK && *pLength == 0)
+		rv = CKR_KEY_SIZE_RANGE;
+	if (rv == CKR_OK)
+		sc_log(context, "PKCS#11 signature size preflight: key_type=%lu output_bytes=%lu",
+			(unsigned long)key_type, (unsigned long)*pLength);
+	else
+		sc_log(context, "PKCS#11 signature size preflight failed: rv=0x%lx",
+			(unsigned long)rv);
 
 	LOG_FUNC_RETURN(context, (int) rv);
 }

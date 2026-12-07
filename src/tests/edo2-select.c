@@ -1,5 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 /* Mock APDU regression tests for the e-Dowod 2.1 verified file paths. */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -9,6 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "libopensc/internal.h"
 #include "libopensc/cards.h"
@@ -41,6 +45,8 @@ static unsigned int auto_pace_application_step;
 static unsigned int auto_pace_fail_at;
 static unsigned int reader_lock_depth;
 static unsigned int reader_lock_calls;
+static unsigned int reader_lock_failures;
+static int reader_lock_error;
 static unsigned int reader_unlock_calls;
 static const u8 *expected_path_sequence;
 static size_t expected_path_sequence_len;
@@ -52,6 +58,9 @@ static unsigned int iso_path_transmissions;
 static int pin1_apdu_active;
 static u8 pin1_response_sw1, pin1_response_sw2;
 static unsigned int pin1_apdu_count;
+static unsigned int verify_expected_reference = SYNTHETIC_PIN1_REFERENCE;
+static size_t verify_expected_lc = 8;
+static const u8 *verify_expected_data;
 static int mse_apdu_active;
 static unsigned int mse_apdu_count;
 static u8 expected_mse_key_reference;
@@ -97,6 +106,74 @@ static size_t expected_eac_sm_response_capacity(size_t plaintext_capacity)
 
 int __real_sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu);
 
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE) && defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+static int fail_aid_transport;
+
+/* Some build sandboxes deny even AF_UNIX datagram sends. In that case
+ * check the driver records and flags with a bounded transport double. */
+static int mock_cache_pair[2] = { -1, -1 };
+static char mock_cache_records[16][256];
+static size_t mock_cache_lengths[16], mock_cache_read, mock_cache_count;
+
+ssize_t __real_send(int fd, const void *buf, size_t len, int flags);
+ssize_t __wrap_send(int fd, const void *buf, size_t len, int flags)
+{
+	if (mock_cache_pair[0] < 0 || fd != mock_cache_pair[0])
+		return __real_send(fd, buf, len, flags);
+	assert((flags & MSG_DONTWAIT) != 0);
+	if (fcntl(fd, F_GETFD) < 0)
+		return -1;
+	if (fcntl(mock_cache_pair[1], F_GETFD) < 0) {
+		assert((flags & MSG_NOSIGNAL) != 0);
+		errno = EPIPE;
+		return -1;
+	}
+	if (mock_cache_count == sizeof(mock_cache_lengths) / sizeof(mock_cache_lengths[0])) {
+		errno = EAGAIN;
+		return -1;
+	}
+	assert(len <= sizeof(mock_cache_records[0]));
+	memcpy(mock_cache_records[mock_cache_count], buf, len);
+	mock_cache_lengths[mock_cache_count++] = len;
+	return (ssize_t)len;
+}
+
+static ssize_t cache_diag_receive(int fd, char *record, size_t capacity)
+{
+	if (fd != mock_cache_pair[1])
+		return recv(fd, record, capacity, MSG_DONTWAIT);
+	if (mock_cache_read == mock_cache_count) {
+		mock_cache_read = mock_cache_count = 0;
+		errno = EAGAIN;
+		return -1;
+	}
+	size_t length = mock_cache_lengths[mock_cache_read];
+	assert(length <= capacity);
+	memcpy(record, mock_cache_records[mock_cache_read++], length);
+	return (ssize_t)length;
+}
+
+static void expect_cache_event(int fd, const char *expected)
+{
+	char record[256];
+	ssize_t length = cache_diag_receive(fd, record, sizeof(record));
+
+	if (length != (ssize_t)strlen(expected))
+		fprintf(stderr, "Expected cache record of length %zu, got %zd: %s",
+				strlen(expected), length, expected);
+	assert(length == (ssize_t)strlen(expected));
+	assert(memcmp(record, expected, (size_t)length) == 0);
+}
+
+static void expect_cache_queue_empty(int fd)
+{
+	char byte;
+
+	assert(cache_diag_receive(fd, &byte, sizeof(byte)) < 0);
+	assert(errno == EAGAIN || errno == EWOULDBLOCK);
+}
+#endif
+
 int __wrap_sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 {
 	if (logical_select_mock_active) {
@@ -114,6 +191,10 @@ int __wrap_sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 			if (expected_aid_value)
 				assert(memcmp(apdu->data, expected_aid_value,
 						expected_aid_len) == 0);
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE) && defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+			if (fail_aid_transport)
+				return SC_ERROR_TRANSMIT_FAILED;
+#endif
 			if (fail_aid_select) {
 				apdu->sw1 = 0x6A;
 				apdu->sw2 = 0x82;
@@ -254,10 +335,14 @@ int __wrap_sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 		return __real_sc_transmit_apdu(card, apdu);
 	pin1_apdu_count++;
 	assert(apdu->ins == 0x20 && apdu->p1 == 0x00);
-	assert(apdu->p2 == SYNTHETIC_PIN1_REFERENCE);
-	assert(apdu->cse == SC_APDU_CASE_3_SHORT && apdu->lc == 8 &&
-			apdu->datalen == 8);
+	assert(apdu->p2 == verify_expected_reference);
+	assert(apdu->cse == SC_APDU_CASE_3_SHORT &&
+			apdu->lc == verify_expected_lc &&
+			apdu->datalen == verify_expected_lc);
 	assert(apdu->data != NULL);
+	if (verify_expected_data)
+		assert(memcmp(apdu->data, verify_expected_data,
+				verify_expected_lc) == 0);
 	assert(apdu->flags & SC_APDU_FLAGS_NO_RETRY_WL);
 	assert(apdu->flags & SC_APDU_FLAGS_NO_GET_RESP);
 	assert(card->sm_ctx.sm_mode == SM_MODE_TRANSMIT);
@@ -580,8 +665,12 @@ static int mock_transmit(sc_reader_t *reader, sc_apdu_t *apdu)
 static int mock_lock(sc_reader_t *reader)
 {
 	(void)reader;
-	reader_lock_depth++;
 	reader_lock_calls++;
+	if (reader_lock_failures) {
+		reader_lock_failures--;
+		return reader_lock_error;
+	}
+	reader_lock_depth++;
 	return SC_SUCCESS;
 }
 
@@ -591,6 +680,13 @@ static int mock_unlock(sc_reader_t *reader)
 	assert(reader_lock_depth > 0);
 	reader_lock_depth--;
 	reader_unlock_calls++;
+	return SC_SUCCESS;
+}
+
+static int mock_reset(sc_reader_t *reader, int cold_reset)
+{
+	(void)reader;
+	(void)cold_reset;
 	return SC_SUCCESS;
 }
 
@@ -737,7 +833,8 @@ int main(void)
 	static const struct sc_reader_operations reader_ops = {
 		.transmit = mock_transmit,
 		.lock = mock_lock,
-		.unlock = mock_unlock
+		.unlock = mock_unlock,
+		.reset = mock_reset
 	};
 	static const u8 dir_fid[] = { 0x2F, 0x00 };
 	static const u8 ca_fid[] = { 0x01, 0x1C };
@@ -775,6 +872,21 @@ int main(void)
 	int r;
 	int tries_left;
 	struct sc_app_info app_sscd, app_emrtd;
+
+	/* Signing authorization is bound to the PrKDF key reference and its PIN
+	 * role. Neither authenticated PIN can authorize the other role's key. */
+	assert(sc_edo2_sign_role_for_key(0x02, 0x02, 0x03, 1, 0) ==
+			SC_EDO2_SIGN_ROLE_PIN1);
+	assert(sc_edo2_sign_role_for_key(0x02, 0x02, 0x03, 0, 1) ==
+			SC_EDO2_SIGN_ROLE_NONE);
+	assert(sc_edo2_sign_role_for_key(0x03, 0x02, 0x03, 0, 1) ==
+			SC_EDO2_SIGN_ROLE_PIN2);
+	assert(sc_edo2_sign_role_for_key(0x03, 0x02, 0x03, 1, 0) ==
+			SC_EDO2_SIGN_ROLE_NONE);
+	assert(sc_edo2_sign_role_for_key(0x04, 0x02, 0x03, 1, 1) ==
+			SC_EDO2_SIGN_ROLE_NONE);
+	assert(sc_edo2_sign_role_for_key(0x02, 0x02, 0x02, 1, 1) ==
+			SC_EDO2_SIGN_ROLE_NONE);
 
 	memset(&ctx, 0, sizeof(ctx));
 	memset(&reader, 0, sizeof(reader));
@@ -1164,6 +1276,30 @@ int main(void)
 	app_sdo_path.count = -1;
 	expected_aid_len = sizeof(sscd_aid);
 	expected_aid_value = sscd_aid;
+#if defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+	int cache_pair[2];
+	char cache_fd[16], store_event[256];
+	char result_event[256];
+
+	assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, cache_pair) == 0);
+	if (__real_send(cache_pair[0], "probe", 5, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) {
+		assert(errno == EPERM || errno == EACCES);
+		mock_cache_pair[0] = cache_pair[0];
+		mock_cache_pair[1] = cache_pair[1];
+		puts("AID cache diagnostic AF_UNIX send denied; using transport double");
+	} else {
+		char probe[5];
+		assert(recv(cache_pair[1], probe, sizeof(probe), MSG_DONTWAIT) == 5);
+	}
+	assert(unsetenv("OPENSC_EDO2_CACHE_DIAG_FD") == 0);
+	assert(!sc_edo2_selected_aid_is_current(&card, sscd_aid, sizeof(sscd_aid)));
+	expect_cache_queue_empty(cache_pair[1]);
+	puts("AID cache diagnostic default disabled: PASS");
+	assert(setenv("OPENSC_DEBUG", "0", 1) == 0);
+	assert(ctx.debug == 0);
+	snprintf(cache_fd, sizeof(cache_fd), "%d", cache_pair[0]);
+	assert(setenv("OPENSC_EDO2_CACHE_DIAG_FD", cache_fd, 1) == 0);
+#endif
 	logical_select_count = 0;
 	assert(sc_edo2_select_sdo_application_if_needed(&card,
 			&app_sdo_path) == SC_SUCCESS);
@@ -1175,6 +1311,56 @@ int main(void)
 	assert(sc_edo2_select_sdo_application_if_needed(&card,
 			&app_sdo_path) == SC_SUCCESS);
 	assert(logical_select_count == 1);
+#if defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+	expect_cache_event(cache_pair[1], "eDO2 cache event=MISS valid=1 aid_match=0 reader_match=1 pace_generation_match=1\n");
+	expect_cache_event(cache_pair[1], "eDO2 cache event=SELECT-BEGIN caller=edo2_select_name\n");
+	expect_cache_event(cache_pair[1], "eDO2 cache event=SELECT-END result=0 sw=9000\n");
+	expect_cache_event(cache_pair[1], "eDO2 cache event=INVALIDATE valid_before=1 caller=edo2_select_file_tracked reason=selected-application-updated\n");
+	snprintf(store_event, sizeof(store_event),
+			"eDO2 cache event=STORE aid_len=%lu reader_match=1 pace_generation_match=1 caller=edo2_select_file_tracked\n",
+			(unsigned long)sizeof(sscd_aid));
+	expect_cache_event(cache_pair[1], store_event);
+	for (int i = 0; i < 2; i++)
+		expect_cache_event(cache_pair[1], "eDO2 cache event=HIT valid=1 aid_match=1 reader_match=1 pace_generation_match=1\n");
+	expect_cache_queue_empty(cache_pair[1]);
+	puts("AID cache diagnostic ordering, redacted exact records and debug=0: PASS");
+
+	fail_aid_transport = 1;
+	assert(sc_select_file(&card, &app_sdo_path, NULL) == SC_ERROR_TRANSMIT_FAILED);
+	fail_aid_transport = 0;
+	expect_cache_event(cache_pair[1], "eDO2 cache event=SELECT-BEGIN caller=edo2_select_name\n");
+	snprintf(result_event, sizeof(result_event),
+			"eDO2 cache event=SELECT-END result=%d sw=unavailable\n",
+			SC_ERROR_TRANSMIT_FAILED);
+	expect_cache_event(cache_pair[1], result_event);
+	expect_cache_event(cache_pair[1], "eDO2 cache event=INVALIDATE valid_before=1 caller=edo2_select_file_tracked reason=select-failed\n");
+	expect_cache_queue_empty(cache_pair[1]);
+	puts("AID cache diagnostic status 9000 vs unavailable: PASS");
+
+	/* Fill the real queue, then invoke the production path under a deadline. */
+	unsigned int fills;
+	for (fills = 0; fills < 10000; fills++) {
+		if (send(cache_pair[0], store_event, strlen(store_event), MSG_DONTWAIT) < 0)
+			break;
+	}
+	assert(fills > 0 && fills < 10000);
+	assert(errno == EAGAIN || errno == EWOULDBLOCK);
+	alarm(5);
+	assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path) == SC_SUCCESS);
+	alarm(0);
+	puts("AID cache diagnostic full queue, nonblocking: PASS");
+
+	assert(close(cache_pair[1]) == 0);
+	assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path) == SC_SUCCESS);
+	puts("AID cache diagnostic closed receiver, no SIGPIPE: PASS");
+	assert(close(cache_pair[0]) == 0);
+	assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path) == SC_SUCCESS);
+	assert(setenv("OPENSC_EDO2_CACHE_DIAG_FD", "invalid", 1) == 0);
+	assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path) == SC_SUCCESS);
+	assert(unsetenv("OPENSC_EDO2_CACHE_DIAG_FD") == 0);
+	mock_cache_pair[0] = mock_cache_pair[1] = -1;
+	puts("AID cache diagnostic invalid and closed writer: PASS");
+#endif
 	expected_aid_value = NULL;
 
 	/* A failed SELECT makes the active application unknown, even when a
@@ -1210,9 +1396,23 @@ int main(void)
 		sc_reader_t other_reader;
 		memset(&other_reader, 0, sizeof(other_reader));
 		card.reader = &other_reader;
+		assert(sc_edo2_pace_generation(&card) == 0);
+		assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path)
+				== SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
 		assert(!sc_edo2_selected_aid_is_current(&card, sscd_aid,
 				sizeof(sscd_aid)));
 		card.reader = &reader;
+	}
+	{
+		unsigned int saved_flags = card.sm_ctx.sm_flags;
+		unsigned int before = logical_select_count;
+
+		card.sm_ctx.sm_flags &= ~SC_SM_FLAGS_REQUIRED;
+		assert(sc_edo2_pace_generation(&card) == 0);
+		assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path)
+				== SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+		assert(logical_select_count == before);
+		card.sm_ctx.sm_flags = saved_flags;
 	}
 	logical_select_mock_active = 0;
 
@@ -1257,6 +1457,37 @@ int main(void)
 		assert(pin1_apdu_count == 1 && sc_edo2_pin1_is_authenticated(&card));
 		assert(sc_edo2_selected_aid_is_current(&card, sscd_aid,
 				sizeof(sscd_aid)));
+		/* A cache hit preserves authorization; a real selection of the
+		 * same AID clears it without issuing any additional VERIFY. */
+		assert(sc_edo2_select_sdo_application_if_needed(&card, &app_sdo_path)
+				== SC_SUCCESS);
+		assert(pin1_apdu_count == 1 && sc_edo2_pin1_is_authenticated(&card));
+		logical_select_mock_active = 1;
+		expected_aid_value = sscd_aid;
+		logical_select_count = 0;
+		assert(sc_select_file(&card, &app_sdo_path, NULL) == SC_SUCCESS);
+		assert(logical_select_count == 1 && pin1_apdu_count == 1);
+		assert(!sc_edo2_pin1_is_authenticated(&card));
+		assert(sc_edo2_pace_is_established(&card));
+		logical_select_mock_active = 0;
+		assert(sc_pkcs15_verify_pin(&p15, &pin_object, pin_fixture,
+				sizeof(pin_fixture)) == SC_SUCCESS);
+#if defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+		logical_select_mock_active = 1;
+		fail_aid_transport = 1;
+		logical_select_count = 0;
+		assert(sc_select_file(&card, &app_sdo_path, NULL) == SC_ERROR_TRANSMIT_FAILED);
+		assert(logical_select_count == 1 && pin1_apdu_count == 2);
+		assert(!sc_edo2_pin1_is_authenticated(&card));
+		fail_aid_transport = 0;
+		assert(sc_select_file(&card, &app_sdo_path, NULL) == SC_SUCCESS);
+		logical_select_mock_active = 0;
+		assert(sc_pkcs15_verify_pin(&p15, &pin_object, pin_fixture,
+				sizeof(pin_fixture)) == SC_SUCCESS);
+#endif
+		expected_aid_value = NULL;
+		assert(sc_edo2_set_identity_key_reference(&card, 0x02) == SC_SUCCESS);
+		assert(sc_edo2_set_personal_key_reference(&card, 0x03) == SC_SUCCESS);
 
 		/* The normalized PrKDF application-DF key has no file_ref: generic
 		 * PKCS#15 has already selected its AID-only Path. The eDO2 callback
@@ -1285,14 +1516,17 @@ int main(void)
 			senv.operation = SC_SEC_OPERATION_SIGN;
 			mse_apdu_count = 0;
 			mse_apdu_active = 1;
-			expected_mse_key_reference = 0x21;
+			expected_mse_key_reference = 0x02;
 			expected_mse_algorithm_reference = 0x54;
 			expected_hash_len = 48;
-			/* The reference is copied from PrKDF, but MSE is deferred until
-			 * compute_signature knows which digest profile is in use. */
-			assert(prepare_sign_env(&card, 0x21, SC_ALGORITHM_ECDSA_HASH_SHA384) == SC_SUCCESS);
+			/* A key reference not registered for either authentication role
+			 * must be rejected before a cryptographic APDU. */
+			assert(prepare_sign_env(&card, 0x21,
+					SC_ALGORITHM_ECDSA_HASH_SHA384) ==
+				SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
 			assert(mse_apdu_count == 0);
-			expected_mse_key_reference = 0x02;
+			/* MSE receives the dynamic PrKDF reference; its algorithm profile
+			 * is deferred until compute_signature knows the digest length. */
 			assert(prepare_sign_env(&card, 0x02, SC_ALGORITHM_ECDSA_HASH_SHA384) == SC_SUCCESS);
 			hash_apdu_count = 0;
 			sign_apdu_count = 0;
@@ -1458,16 +1692,176 @@ int main(void)
 			mse_apdu_active = 0;
 		}
 
+		/* PIN2 uses the production PKCS#15 VERIFY bridge and the eDO2 card
+		 * callback. It has an independent reference and authorization state.
+		 * The synthetic value is test data only and is never logged. */
+		{
+			static const u8 pin2_fixture[] = { '1', '3', '5', '7', '9', '0' };
+			static const u8 pin2_encoded[] = {
+				'1', '3', '5', '7', '9', '0', 0x00, 0x00
+			};
+			struct sc_pkcs15_auth_info pin2_info;
+			struct sc_pkcs15_object pin2_object;
+			unsigned long saved_sm_flags;
+			int saved_sm_mode;
+
+			memset(&pin2_info, 0, sizeof(pin2_info));
+			memset(&pin2_object, 0, sizeof(pin2_object));
+			pin2_info.auth_type = SC_PKCS15_PIN_AUTH_TYPE_PIN;
+			pin2_info.auth_method = SC_AC_CHV;
+			pin2_info.attrs.pin.reference = 0x82;
+			pin2_info.attrs.pin.flags = SC_PKCS15_PIN_FLAG_LOCAL |
+				SC_PKCS15_PIN_FLAG_INITIALIZED |
+				SC_PKCS15_PIN_FLAG_NEEDS_PADDING |
+				SC_PKCS15_PIN_FLAG_EXCHANGE_REF_DATA;
+			pin2_info.attrs.pin.type = SC_PKCS15_PIN_TYPE_ASCII_NUMERIC;
+			pin2_info.attrs.pin.min_length = 6;
+			pin2_info.attrs.pin.max_length = 6;
+			pin2_info.attrs.pin.stored_length = 8;
+			pin2_info.attrs.pin.pad_char = 0x00;
+			pin2_object.data = &pin2_info;
+			sc_edo2_clear_pin1_authentication(&card);
+			assert(sc_edo2_set_pin2_reference(&card, 0x82) == SC_SUCCESS);
+			assert(!sc_edo2_pin1_is_authenticated(&card));
+			assert(!sc_edo2_pin2_is_authenticated(&card));
+
+			verify_expected_reference = 0x82;
+			verify_expected_lc = 8;
+			verify_expected_data = pin2_encoded;
+			pin1_apdu_count = 0;
+			pin1_response_sw1 = 0x90;
+			pin1_response_sw2 = 0x00;
+			pin1_apdu_active = 1;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) == SC_SUCCESS);
+			assert(pin1_apdu_count == 1);
+			assert(sc_edo2_pin2_is_authenticated(&card));
+			assert(!sc_edo2_pin1_is_authenticated(&card));
+
+			/* A changed reference or missing protected-channel state is rejected
+			 * before transport; no alternate P2 or plaintext path is attempted. */
+			pin2_info.attrs.pin.reference = 0x83;
+			pin1_apdu_count = 0;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) == SC_ERROR_NOT_SUPPORTED);
+			assert(pin1_apdu_count == 0);
+			pin2_info.attrs.pin.reference = 0x82;
+			saved_sm_mode = card.sm_ctx.sm_mode;
+			saved_sm_flags = card.sm_ctx.sm_flags;
+			card.sm_ctx.sm_mode = SM_MODE_NONE;
+			pin1_apdu_count = 0;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) ==
+					SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+			assert(pin1_apdu_count == 0);
+			card.sm_ctx.sm_mode = saved_sm_mode;
+			card.sm_ctx.sm_flags = saved_sm_flags;
+
+			/* PKCS#15 metadata is checked before transport; no alternate
+			 * padding format is tried. */
+			pin2_info.attrs.pin.stored_length = 7;
+			pin1_apdu_count = 0;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) == SC_ERROR_INVALID_DATA);
+			assert(pin1_apdu_count == 0);
+			pin2_info.attrs.pin.stored_length = 8;
+			{
+				static const u8 short_pin[] = { '1', '2', '3', '4', '5' };
+				pin1_apdu_count = 0;
+				assert(sc_pkcs15_verify_pin(&p15, &pin2_object, short_pin,
+						sizeof(short_pin)) == SC_ERROR_INVALID_PIN_LENGTH);
+				assert(pin1_apdu_count == 0);
+			}
+
+			/* A wrong PIN2 response is exactly one transmission, updates only
+			 * its retry count, and does not invalidate PIN1 or PACE. */
+			pin1_apdu_count = 0;
+			pin1_response_sw1 = 0x63;
+			pin1_response_sw2 = 0xC2;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) == SC_ERROR_PIN_CODE_INCORRECT);
+			assert(pin1_apdu_count == 1 && pin2_info.tries_left == 2);
+			assert(!sc_edo2_pin2_is_authenticated(&card));
+			assert(!sc_edo2_pin1_is_authenticated(&card));
+			assert(sc_edo2_pace_is_established(&card));
+
+			/* Re-authenticate PIN2 once in this synthetic fixture so the next
+			 * wrong PIN1 response can prove that the two local states are
+			 * independent. This is not a retry loop. */
+			pin1_apdu_count = 0;
+			pin1_response_sw1 = 0x90;
+			pin1_response_sw2 = 0x00;
+			assert(sc_pkcs15_verify_pin(&p15, &pin2_object, pin2_fixture,
+					sizeof(pin2_fixture)) == SC_SUCCESS);
+			assert(pin1_apdu_count == 1 && sc_edo2_pin2_is_authenticated(&card));
+			/* The dynamic personal PrKDF reference is usable only while PIN2
+			 * (not PIN1) is authenticated in this PACE generation. */
+			{
+				u8 pin2_sign_input[48], pin2_sign_output[96] = { 0 };
+				unsigned int before_hash = hash_apdu_count;
+				unsigned int before_sign = sign_apdu_count;
+				unsigned int before_mse = mse_apdu_count;
+				unsigned int before_transport = signing_transport_count;
+				size_t i;
+
+				for (i = 0; i < sizeof(pin2_sign_input); i++)
+					pin2_sign_input[i] = expected_hash[i] = (u8)(0x30 + i);
+				expected_hash_len = sizeof(pin2_sign_input);
+				expected_mse_algorithm_reference = 0x54;
+				expected_mse_key_reference = 0x03;
+				sign_response_mode = 0;
+				hash_apdu_fail = 0;
+				hash_response_mismatch = 0;
+				assert(sc_edo2_set_personal_key_reference(&card, 0x03) ==
+						SC_SUCCESS);
+				assert(prepare_sign_env(&card, 0x03,
+						SC_ALGORITHM_ECDSA_HASH_SHA384) == SC_SUCCESS);
+				mse_apdu_active = 1;
+				hash_apdu_active = 1;
+				sign_apdu_active = 1;
+				signing_stage = 0;
+				assert(card.ops->compute_signature(&card, pin2_sign_input,
+						sizeof(pin2_sign_input), pin2_sign_output,
+						sizeof(pin2_sign_output)) ==
+						(int)sizeof(pin2_sign_output));
+				mse_apdu_active = 0;
+				hash_apdu_active = 0;
+				sign_apdu_active = 0;
+				assert(mse_apdu_count == before_mse + 1 &&
+						hash_apdu_count == before_hash + 1 &&
+						sign_apdu_count == before_sign + 1 &&
+						signing_transport_count == before_transport + 3);
+				/* An identity-authentication key is not enabled by PIN2. */
+				assert(prepare_sign_env(&card, 0x02,
+						SC_ALGORITHM_ECDSA_HASH_SHA384) ==
+						SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+				assert(signing_transport_count == before_transport + 3);
+				sc_mem_clear(pin2_sign_input, sizeof(pin2_sign_input));
+				sc_mem_clear(pin2_sign_output, sizeof(pin2_sign_output));
+			}
+
+			/* A reference collision with PIN1 is rejected by the registration
+			 * layer; the selected PIN object itself is never rewritten. */
+			assert(sc_edo2_set_pin2_reference(&card,
+					SYNTHETIC_PIN1_REFERENCE) == SC_ERROR_INVALID_DATA);
+			pin1_apdu_active = 0;
+			verify_expected_reference = SYNTHETIC_PIN1_REFERENCE;
+			verify_expected_lc = 8;
+			verify_expected_data = NULL;
+		}
+
 		/* A wrong PIN is a single response, updates the remaining count and
 		 * does not invalidate the otherwise healthy PACE channel. */
 		pin1_apdu_count = 0;
 		pin_tries = -1;
 		pin1_response_sw1 = 0x63;
 		pin1_response_sw2 = 0xC2;
+		pin1_apdu_active = 1;
 		assert(sc_pkcs15_verify_pin(&p15, &pin_object, pin_fixture,
 				sizeof(pin_fixture)) == SC_ERROR_PIN_CODE_INCORRECT);
 		assert(pin1_apdu_count == 1 && pin_info.tries_left == 2);
 		assert(sc_edo2_pin1_is_authenticated(&card) == 0);
+		assert(sc_edo2_pin2_is_authenticated(&card));
 		assert(sc_edo2_pace_is_established(&card));
 		assert(sc_edo2_pace_generation(&card) != 0);
 
@@ -1635,6 +2029,43 @@ int main(void)
 		assert(fclose(diagnostic_log) == 0);
 	}
 
+	/* PC/SC lock reattachment that fails on retry has no success callback.
+	 * The old generation must not survive, even with the same reader pointer. */
+	{
+		uint64_t old_generation = sc_edo2_pace_generation(&card);
+		assert(old_generation != 0);
+		logical_select_mock_active = 1;
+		expected_aid_len = sizeof(sscd_aid);
+		expected_aid_value = sscd_aid;
+		assert(sc_select_file(&card, &app_sdo_path, NULL) == SC_SUCCESS);
+		assert(sc_edo2_selected_aid_is_current(&card, sscd_aid, sizeof(sscd_aid)));
+		logical_select_mock_active = 0;
+		expected_aid_value = NULL;
+		reader_lock_error = SC_ERROR_READER_REATTACHED;
+		reader_lock_failures = 10;
+		assert(sc_lock(&card) == SC_ERROR_READER_REATTACHED);
+		reader_lock_failures = 0;
+		assert(!card.lock_count && !reader_lock_depth);
+		assert(sc_edo2_pace_generation(&card) == 0);
+		assert(!sc_edo2_selected_aid_is_current(&card, sscd_aid, sizeof(sscd_aid)));
+		assert(card.sm_ctx.sm_flags & SC_SM_FLAGS_FAILED);
+		assert(sc_lock(&card) == SC_SUCCESS);
+		assert(sc_edo2_pace_generation(&card) == 0);
+		assert(sc_unlock(&card) == SC_SUCCESS);
+
+		/* Normal lock recovery alone did not restore the former channel.
+		 * Reset and a new explicit PACE can create a new generation. */
+		assert(sc_reset(&card, 1) == SC_SUCCESS);
+		pace_cardaccess_sequence = 1;
+		pace_sequence_step = 0;
+		assert(sc_verify(&card, SC_AC_CHV, PACE_PIN_ID_CAN, can, sizeof(can),
+				&tries_left) == SC_SUCCESS);
+		pace_cardaccess_sequence = 0;
+		assert(sc_edo2_pace_generation(&card) != 0 &&
+				sc_edo2_pace_generation(&card) != old_generation);
+		assert(!sc_edo2_selected_aid_is_current(&card, sscd_aid, sizeof(sscd_aid)));
+		puts("eDO2 reattachment discards old cache; reset and new PACE recover: PASS");
+	}
 	/* Invalid configured CAN is rejected without transport. A failed PACE is
 	 * latched across reset: subsequent enumeration cannot automatically retry. */
 	assert(driver->ops->finish(&card) == SC_SUCCESS);
@@ -1677,6 +2108,22 @@ int main(void)
 		}
 		pace_cardaccess_sequence = 0;
 		mock_pace_fail_first = 0;
+	}
+	/* The stack-allocated card bypasses sc_disconnect_card(), so release the
+	 * algorithm metadata normally owned by sc_card_free(). */
+	{
+		int algorithm_index;
+		for (algorithm_index = 0; algorithm_index < card.algorithm_count;
+				algorithm_index++) {
+			struct sc_algorithm_info *info = &card.algorithms[algorithm_index];
+			if (info->algorithm == SC_ALGORITHM_EC ||
+					info->algorithm == SC_ALGORITHM_EDDSA ||
+					info->algorithm == SC_ALGORITHM_XEDDSA)
+				sc_clear_ec_params(&info->u._ec.params);
+		}
+		free(card.algorithms);
+		card.algorithms = NULL;
+		card.algorithm_count = 0;
 	}
 	if (ctx.conf) {
 		scconf_free(ctx.conf);

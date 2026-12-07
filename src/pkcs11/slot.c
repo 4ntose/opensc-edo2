@@ -331,7 +331,7 @@ CK_RV card_detect(sc_reader_t *reader)
 	CK_RV rv;
 	unsigned int i;
 	int j;
-	static int retry = 3;
+	int retry = 3;
 
 	sc_log(context, "%s: Detecting smart card", reader->name);
 	sc_debug(context, SC_LOG_DEBUG_NORMAL,
@@ -358,7 +358,7 @@ again:
 		/* Only an observed absence permits a fresh attempt after successful
 		 * PACE. A failed attempt remains consumed across reinsertion. */
 		sc_pkcs11_edo2_pace_confirm_absence(reader);
-		reader->flags &= ~SC_READER_CARD_GENERATION_CHANGED;
+		reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED);
 		sc_debug(context, SC_LOG_DEBUG_NORMAL,
 			"eDO2 lifecycle: detect confirmed-absence auto_pace=%s",
 			edo2_pace_state_name(reader_auto_pace_state(reader)));
@@ -367,13 +367,14 @@ again:
 	}
 
 	/* If the card was changed, disconnect the current one */
-	if (rc & (SC_READER_CARD_CHANGED | SC_READER_CARD_GENERATION_CHANGED)) {
+	if (rc & (SC_READER_CARD_CHANGED | SC_READER_CARD_GENERATION_CHANGED |
+			SC_READER_REMOVAL_CONFIRMED)) {
 		sc_log(context, "%s: Card changed", reader->name);
-		if ((rc & SC_READER_CARD_GENERATION_CHANGED) &&
+		if ((rc & (SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED)) &&
 				(rc & SC_READER_CARD_PRESENT)) {
 			sc_pkcs11_edo2_pace_confirm_generation(reader);
 			/* Consume a latched PC/SC event exactly once. */
-			reader->flags &= ~SC_READER_CARD_GENERATION_CHANGED;
+			reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED);
 			sc_debug(context, SC_LOG_DEBUG_NORMAL,
 				"eDO2 lifecycle: generation event consumed; auto_pace=%s",
 				edo2_pace_state_name(reader_auto_pace_state(reader)));
@@ -386,10 +387,8 @@ again:
 		 * does we'll be stuck in an endless loop.
 		 * So better be fussy.*/
 		card_removed(reader);
-		if (!retry--) {
-			retry = 3;
+		if (!retry--)
 			return CKR_TOKEN_NOT_PRESENT;
-		}
 		goto again;
 	}
 
@@ -693,7 +692,9 @@ CK_RV slot_token_removed(CK_SLOT_ID id)
 	slot->login_user = -1;
 	slot->edo2_pace_generation = 0;
 	slot->edo2_pin1_generation = 0;
+	slot->edo2_pin2_generation = 0;
 	slot->edo2_role = PKCS11_EDO2_ROLE_UNSET;
+	slot->edo2_bootstrap_hidden = 0;
 	slot->edo2_auto_pace_state = edo2_auto_pace_state;
 	slot->profile = NULL;
 	pop_all_login_states(slot);

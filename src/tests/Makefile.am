@@ -17,6 +17,19 @@ if ENABLE_OPENSSL
 check_PROGRAMS += edo2-pkcs11-verify
 TESTS += edo2-pkcs11-verify
 
+check_PROGRAMS += edo2-pkcs15-pin2
+TESTS += edo2-pkcs15-pin2
+edo2_pkcs15_pin2_SOURCES = edo2-pkcs15-pin2.c \
+	$(top_srcdir)/src/libopensc/pkcs15-edo2.c
+edo2_pkcs15_pin2_CFLAGS = $(AM_CFLAGS) $(OPTIONAL_OPENSSL_CFLAGS) \
+	-ffunction-sections -fdata-sections
+edo2_pkcs15_pin2_LDFLAGS = -Wl,--gc-sections \
+	-Wl,--wrap=sc_pkcs15_read_certificate \
+	-Wl,--wrap=sc_edo2_pace_is_established
+edo2_pkcs15_pin2_LDADD = $(top_builddir)/src/libopensc/libopensc.la \
+	$(top_builddir)/src/common/libscdl.la \
+	$(top_builddir)/src/common/libcompat.la $(OPTIONAL_OPENSSL_LIBS)
+
 edo2_pkcs11_verify_SOURCES = edo2-pkcs11-verify.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-global.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-session.c \
@@ -56,15 +69,23 @@ edo2_pkcs11_slots_CFLAGS = $(AM_CFLAGS) $(OPENPACE_CFLAGS) \
 	-ffunction-sections -fdata-sections
 edo2_pkcs11_slots_LDFLAGS = -Wl,--gc-sections \
 	-Wl,--wrap=sc_edo2_set_pin1_reference \
+	-Wl,--wrap=sc_edo2_set_pin2_reference \
+	-Wl,--wrap=sc_edo2_set_identity_key_reference \
+	-Wl,--wrap=sc_edo2_set_personal_key_reference \
 	-Wl,--wrap=sc_pkcs15_edo2_find_identity_auth \
+	-Wl,--wrap=sc_pkcs15_edo2_find_personal_signature_pin \
+	-Wl,--wrap=sc_pkcs15_edo2_find_personal_signature_objects \
 	-Wl,--wrap=sc_pkcs15_edo2_is_identity_auth_key \
+	-Wl,--wrap=sc_edo2_pin1_is_authenticated \
 	-Wl,--wrap=sc_edo2_pace_generation \
 	-Wl,--wrap=sc_detect_card_presence \
-	-Wl,--wrap=sc_connect_card
+	-Wl,--wrap=sc_connect_card \
+	-Wl,--wrap=card_detect
 edo2_pkcs11_slots_LDADD = $(top_builddir)/src/libopensc/libopensc.la \
 	$(top_builddir)/src/common/libscdl.la \
 	$(top_builddir)/src/common/libcompat.la \
 	$(OPENPACE_LIBS) $(OPTIONAL_OPENSSL_LIBS) $(PTHREAD_LIBS)
+
 endif
 
 if ENABLE_EDO2_LIFECYCLE_TEST
@@ -81,8 +102,10 @@ edo2_pkcs11_lifecycle_LDADD = $(OPTIONAL_OPENSSL_LIBS)
 edo2_pkcs11_lifecycle_CFLAGS = $(AM_CFLAGS) -ffunction-sections -fdata-sections
 edo2_pkcs11_lifecycle_LDFLAGS = -Wl,--gc-sections \
 	-Wl,--wrap=sc_edo2_pace_generation -Wl,--wrap=sc_edo2_pin1_is_authenticated \
+	-Wl,--wrap=sc_edo2_pin2_is_authenticated \
 	-Wl,--wrap=sc_edo2_end_pace \
-	-Wl,--wrap=sc_edo2_clear_pin1_authentication
+	-Wl,--wrap=sc_edo2_clear_pin1_authentication \
+	-Wl,--wrap=sc_edo2_clear_pin2_authentication
 endif
 
 AM_CPPFLAGS = -I$(top_srcdir)/src
@@ -115,7 +138,7 @@ edo2_pkcs15_dir_LDADD = $(top_builddir)/src/libopensc/libopensc.la \
 edo2_select_SOURCES = edo2-select.c $(top_srcdir)/src/libopensc/card-edo2.c \
 	$(top_srcdir)/src/libopensc/iso7816.c
 edo2_select_CFLAGS = $(AM_CFLAGS) -ffunction-sections -fdata-sections
-edo2_select_LDFLAGS = -Wl,--gc-sections -Wl,--wrap=sc_transmit_apdu
+edo2_select_LDFLAGS = -Wl,--gc-sections -Wl,--wrap=sc_transmit_apdu -Wl,--wrap=send
 edo2_select_LDADD = $(top_builddir)/src/libopensc/libopensc.la \
 	$(top_builddir)/src/common/libscdl.la \
 	$(top_builddir)/src/common/libcompat.la

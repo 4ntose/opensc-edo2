@@ -1,11 +1,10 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 /* Offline regression for production eDO2 PIN1 token publication. */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
 #endif
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -20,6 +19,10 @@
 
 CK_RV sc_pkcs11_test_edo2_publish_pin1_after_can(
 		struct sc_pkcs11_slot *bootstrap_slot, struct sc_pkcs15_card *p15card);
+CK_RV sc_pkcs11_test_edo2_publish_pin2_after_can(
+		struct sc_pkcs11_slot *bootstrap_slot, struct sc_pkcs15_card *p15card);
+int sc_pkcs11_test_edo2_personal_key_cache_valid(
+		struct sc_pkcs15_card *p15card, struct sc_pkcs15_object *p15_obj);
 void sc_pkcs11_test_edo2_release_pin1_fixture(void);
 int sc_pkcs11_test_edo2_create_identity_private_key(
 		struct sc_pkcs15_card *p15card, struct sc_pkcs15_object *p15_obj);
@@ -32,11 +35,17 @@ int sc_pkcs11_test_pkcs15_login_has_discovery_work(
 		const struct sc_pkcs15_object *last_object);
 unsigned int sc_pkcs11_test_pkcs15_login_discovery_class_mask(
 		const struct sc_pkcs15_card *p15card);
+CK_RV sc_pkcs11_test_ec_private_modulus_bits(
+		const struct sc_pkcs15_prkey_info *prv_info,
+		const struct sc_pkcs15_pubkey *pubkey, CK_ULONG *field_bits);
+CK_RV sc_pkcs11_test_private_ec_params_by_id(CK_ATTRIBUTE_PTR attr,
+		int ambiguous);
 
 static int lifecycle_presence_samples[4];
 static unsigned int lifecycle_presence_count;
 static unsigned int lifecycle_presence_index;
 static unsigned int lifecycle_connect_count;
+static bool slotinfo_detect_mock;
 
 static void test_pcsc_event_counter(void)
 {
@@ -80,6 +89,14 @@ static void test_pcsc_event_counter(void)
 	assert(!sc_pcsc_event_counter_update(&state, 1, 1, 41));
 }
 
+static bool fixture_pin1_authenticated;
+
+int __wrap_sc_edo2_pin1_is_authenticated(struct sc_card *card)
+{
+	(void)card;
+	return fixture_pin1_authenticated;
+}
+
 int __wrap_sc_detect_card_presence(sc_reader_t *reader)
 {
 	(void)reader;
@@ -95,9 +112,21 @@ int __wrap_sc_connect_card(sc_reader_t *reader, struct sc_card **card)
 	return SC_ERROR_CARD_RESET;
 }
 
+CK_RV __real_card_detect(sc_reader_t *reader);
+
+CK_RV __wrap_card_detect(sc_reader_t *reader)
+{
+	if (slotinfo_detect_mock)
+		return CKR_OK;
+	return __real_card_detect(reader);
+}
+
 static struct sc_pkcs15_object *fixture_identity_pin;
+static struct sc_pkcs15_object *fixture_personal_pin;
+static struct sc_pkcs15_object *fixture_personal_key;
 static struct sc_pkcs15_object *fixture_identity_key;
 static int fixture_identity_rc;
+static int fixture_personal_rc;
 static int fixture_set_reference_rc;
 static uint64_t fixture_pace_generation;
 static unsigned int fixture_identity_key_checks;
@@ -171,11 +200,53 @@ int __wrap_sc_pkcs15_edo2_find_identity_auth(struct sc_pkcs15_card *p15card,
 	return fixture_identity_rc;
 }
 
+int __wrap_sc_pkcs15_edo2_find_personal_signature_pin(
+		struct sc_pkcs15_card *p15card, struct sc_pkcs15_object **pin_obj)
+{
+	(void)p15card;
+	*pin_obj = fixture_personal_pin;
+	return fixture_personal_rc;
+}
+
+int __wrap_sc_pkcs15_edo2_find_personal_signature_objects(
+		struct sc_pkcs15_card *p15card, struct sc_pkcs15_object **pin_obj,
+		struct sc_pkcs15_object **private_key_obj)
+{
+	(void)p15card;
+	*pin_obj = fixture_personal_pin;
+	*private_key_obj = fixture_personal_key;
+	return fixture_personal_rc;
+}
+
 int __wrap_sc_edo2_set_pin1_reference(struct sc_card *card,
 		unsigned int reference)
 {
 	(void)card;
 	(void)reference;
+	return fixture_set_reference_rc;
+}
+
+int __wrap_sc_edo2_set_pin2_reference(struct sc_card *card,
+		unsigned int reference)
+{
+	(void)card;
+	(void)reference;
+	return fixture_set_reference_rc;
+}
+
+int __wrap_sc_edo2_set_identity_key_reference(struct sc_card *card,
+		unsigned int reference)
+{
+	(void)card;
+	(void)reference;
+	return fixture_set_reference_rc;
+}
+
+int __wrap_sc_edo2_set_personal_key_reference(struct sc_card *card,
+		unsigned int reference)
+{
+	(void)card;
+	assert(reference != 0);
 	return fixture_set_reference_rc;
 }
 
@@ -304,9 +375,15 @@ int main(void)
 	struct sc_pkcs15_df aodf = { .type = SC_PKCS15_AODF };
 	struct sc_pkcs15_auth_info auth = { 0 };
 	struct sc_pkcs15_object pin = { 0 };
+	struct sc_pkcs15_auth_info personal_auth = { 0 };
+	struct sc_pkcs15_object personal_pin = { 0 };
 	struct sc_pkcs15_df prkdf = { .type = SC_PKCS15_PRKDF };
 	struct sc_pkcs15_prkey_info private_key_info = { 0 };
 	struct sc_pkcs15_object private_key = { 0 };
+	struct sc_pkcs15_prkey_info personal_key_info = { 0 };
+	struct sc_pkcs15_prkey_info ec_size_info = { 0 };
+	struct sc_pkcs15_pubkey ec_size_pubkey = { 0 };
+	struct sc_pkcs15_object personal_key = { 0 };
 	struct sc_pkcs15_object public_certificate = { 0 };
 	struct sc_pkcs11_object public_certificate_wrapper = { 0 };
 	struct sc_pkcs15_object other_private_key = { 0 };
@@ -333,7 +410,10 @@ int main(void)
 		{ CKA_ID, key_id, sizeof(key_id) }
 	};
 	int pin_slot_visible = 0;
+	CK_ULONG ec_field_bits = 0;
 	CK_TOKEN_INFO token_info;
+	CK_SLOT_INFO slot_info;
+	CK_MECHANISM_INFO mechanism_info;
 	struct sc_pkcs11_slot *slot;
 	struct sc_pkcs11_slot *pin_slot = NULL;
 	struct fixture_certificate fixture_cert = {
@@ -355,6 +435,33 @@ int main(void)
 	CK_RV rv;
 
 	test_pcsc_event_counter();
+
+	/* Exercise the production EC private-key size helper for a token where the
+	 * PrKDF has fieldLength but no local public-key wrapper is available. */
+	ec_size_info.field_length = 384;
+	assert(sc_pkcs11_test_ec_private_modulus_bits(&ec_size_info, NULL,
+			&ec_field_bits) == CKR_OK);
+	assert(ec_field_bits == 384 && ((ec_field_bits + 7) / 8) * 2 == 96);
+
+	/* Existing PKCS#15 cards can still obtain the size from linked public-key
+	 * metadata when PrKDF does not carry fieldLength. */
+	ec_size_info.field_length = 0;
+	ec_size_pubkey.u.ec.params.field_length = 384;
+	assert(sc_pkcs11_test_ec_private_modulus_bits(&ec_size_info,
+			&ec_size_pubkey, &ec_field_bits) == CKR_OK);
+	assert(ec_field_bits == 384);
+	ec_size_pubkey.u.ec.params.field_length = 0;
+	ec_size_pubkey.u.ec.ecpointQ.len = 97;
+	assert(sc_pkcs11_test_ec_private_modulus_bits(&ec_size_info,
+			&ec_size_pubkey, &ec_field_bits) == CKR_OK);
+	assert(ec_field_bits == 384);
+	/* Incomplete metadata must not report success while leaving the output
+	 * untouched (the previous behavior exposed an uninitialized stack value). */
+	ec_size_pubkey.u.ec.ecpointQ.len = 1;
+	assert(sc_pkcs11_test_ec_private_modulus_bits(&ec_size_info,
+			&ec_size_pubkey, &ec_field_bits) == CKR_ATTRIBUTE_TYPE_INVALID);
+	assert(sc_pkcs11_test_ec_private_modulus_bits(&ec_size_info, NULL,
+			&ec_field_bits) == CKR_ATTRIBUTE_TYPE_INVALID);
 
 	/* Do not initialize OpenSC's reader backends in this test: a PKCS#11
 	 * context created via sc_context_create() may detect real PC/SC readers. */
@@ -406,6 +513,7 @@ int main(void)
 	private_key.auth_id = auth.auth_id;
 	private_key_info.id.len = 1;
 	private_key_info.id.value[0] = 0x42;
+	private_key_info.key_reference = 0x02;
 	private_key_info.native = 1;
 	private_key_info.field_length = 384;
 	private_key_info.usage = SC_PKCS15_PRKEY_USAGE_SIGN;
@@ -479,10 +587,32 @@ int main(void)
 	assert(pin_slot_visible);
 	assert(C_GetTokenInfo(pin_slot_id, &token_info) == CKR_OK);
 	assert(token_info.ulMinPinLen == 4 && token_info.ulMaxPinLen == 4);
+	assert(memcmp(token_info.label, "e-Dowod SSCD (PIN1)",
+			strlen("e-Dowod SSCD (PIN1)")) == 0);
 	assert(pin_slot && pin_slot->edo2_pace_generation == fixture_pace_generation);
 	assert(pin_slot->edo2_pin1_generation == 0 && pin_slot->login_user == -1);
 	expect_slot_count(2); /* repeated enumeration must not publish a duplicate */
 	assert(p11card.num_slots == 2);
+	/* Configured PACE consumes the logical CAN token while preserving the
+	 * physical reader slot. C_GetSlotInfo must not resurrect it as present. */
+	bootstrap.edo2_bootstrap_hidden = 1;
+	bootstrap.slot_info.flags &= ~CKF_TOKEN_PRESENT;
+	memset(&bootstrap.token_info, 0, sizeof(bootstrap.token_info));
+	bootstrap.slot_state_expires = 0;
+	slotinfo_detect_mock = true;
+	assert(C_GetSlotInfo(bootstrap.id, &slot_info) == CKR_OK);
+	slotinfo_detect_mock = false;
+	assert(!(slot_info.flags & CKF_TOKEN_PRESENT));
+	assert(C_GetTokenInfo(bootstrap.id, &token_info) == CKR_TOKEN_NOT_PRESENT);
+	{
+		CK_ULONG mechanism_count = 0;
+		assert(C_GetMechanismList(bootstrap.id, NULL, &mechanism_count) ==
+				CKR_TOKEN_NOT_PRESENT);
+		assert(C_GetMechanismInfo(bootstrap.id, CKM_ECDSA, &mechanism_info) ==
+				CKR_TOKEN_NOT_PRESENT);
+	}
+	/* C_GetSlotList(tokenPresent=true) filters through the same TOKEN_PRESENT
+	 * slot flag asserted absent above. */
 	/* Exercise the production private-key wrapper creation and slot filter:
 	 * the uniquely resolved identity key is retained in framework data, never
 	 * attached to CAN, and attached to PIN1 only through matching auth_id. */
@@ -524,6 +654,11 @@ int main(void)
 		pin_slot->token_info.flags |= CKF_LOGIN_REQUIRED;
 		assert(list_init(&sessions) == 0);
 		assert(list_attributes_seeker(&sessions, session_seeker) == 0);
+		/* The remaining object-finder assertions exercise the pre-PACE CAN
+		 * token scenario; restore that explicit fixture after the post-PACE
+		 * hidden-token API checks above. */
+		bootstrap.edo2_bootstrap_hidden = 0;
+		bootstrap.slot_info.flags |= CKF_TOKEN_PRESENT;
 		assert(C_OpenSession(pin_slot_id, CKF_SERIAL_SESSION, NULL, NULL,
 				&find_session) == CKR_OK);
 		assert(C_OpenSession(bootstrap.id, CKF_SERIAL_SESSION, NULL, NULL,
@@ -570,6 +705,7 @@ int main(void)
 	slot->login_user = CKU_USER;
 	slot->edo2_pace_generation = fixture_pace_generation;
 	slot->edo2_pin1_generation = fixture_pace_generation;
+	fixture_pin1_authenticated = true;
 	assert(C_FindObjectsInit(find_session, &find_private_key, 1) == CKR_OK);
 	assert(C_FindObjects(find_session, &found_handle, 1, &found) == CKR_OK);
 	assert(found == 1); /* Same real PKCS#11 object appears after auth. */
@@ -583,8 +719,72 @@ int main(void)
 	assert(sign_value); /* CKA_SIGN uses the fixture's PKCS#15 sign usage. */
 	assert(key_attributes[3].ulValueLen == private_key_info.id.len);
 	assert(key_id[0] == private_key_info.id.value[0]);
+	fixture_pin1_authenticated = false;
 	assert(C_CloseSession(find_session) == CKR_OK);
 	list_destroy(&sessions);
+	fixture_pace_generation = 0;
+	cleanup_slots(&bootstrap);
+
+	/* PIN2 receives only the actual personal-signature private key selected by
+	 * the unique metadata graph; the key is absent from CAN and PIN1 tokens. */
+	setup_slots(&bootstrap, &p11card, &reader, 1);
+	fixture_personal_pin = &personal_pin;
+	fixture_personal_rc = SC_SUCCESS;
+	fixture_set_reference_rc = SC_SUCCESS;
+	personal_pin.type = SC_PKCS15_TYPE_AUTH_PIN;
+	personal_pin.data = &personal_auth;
+	personal_pin.df = &aodf;
+	personal_key.type = SC_PKCS15_TYPE_PRKEY_EC;
+	personal_key.flags = SC_PKCS15_CO_FLAG_PRIVATE;
+	personal_key.data = &personal_key_info;
+	personal_key.df = &prkdf;
+	personal_key.auth_id.len = 1;
+	personal_key.auth_id.value[0] = 0x32;
+	personal_key_info.id.len = 1;
+	personal_key_info.id.value[0] = 0x62;
+	personal_key_info.key_reference = 0x03;
+	personal_key_info.native = 1;
+	personal_key_info.field_length = 384;
+	personal_key_info.usage = SC_PKCS15_PRKEY_USAGE_NONREPUDIATION;
+	fixture_personal_key = &personal_key;
+	personal_auth.auth_type = SC_PKCS15_PIN_AUTH_TYPE_PIN;
+	personal_auth.attrs.pin.reference = 0x82;
+	personal_auth.attrs.pin.type = SC_PKCS15_PIN_TYPE_ASCII_NUMERIC;
+	personal_auth.attrs.pin.min_length = 6;
+	personal_auth.attrs.pin.max_length = 6;
+	personal_auth.attrs.pin.stored_length = 8;
+	personal_auth.auth_id.len = 1;
+	personal_auth.auth_id.value[0] = 0x32;
+	fixture_pace_generation = 19;
+	assert(sc_pkcs11_test_edo2_publish_pin2_after_can(&bootstrap, &p15card)
+			== CKR_OK);
+	assert(p11card.num_slots == 2 && list_size(&virtual_slots) == 2);
+	count = sizeof(ids) / sizeof(ids[0]);
+	assert(C_GetSlotList(CK_TRUE, ids, &count) == CKR_OK && count == 2);
+	pin_slot = NULL;
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *candidate = list_get_at(&virtual_slots, i);
+		if (candidate && candidate->edo2_role == PKCS11_EDO2_ROLE_PIN2)
+			pin_slot = candidate;
+	}
+	assert(pin_slot && pin_slot->edo2_pace_generation == fixture_pace_generation);
+	assert(pin_slot->edo2_pin1_generation == 0 &&
+			pin_slot->edo2_pin2_generation == 0 && pin_slot->login_user == -1);
+	assert(pkcs11_edo2_can_discover(pin_slot, &personal_key));
+	assert(!pkcs11_edo2_can_discover(&bootstrap, &personal_key));
+	assert(sc_pkcs11_test_edo2_slot_has_p15_object(pin_slot, &personal_key));
+	assert(!sc_pkcs11_test_edo2_slot_has_p15_object(&bootstrap, &personal_key));
+	assert(sc_pkcs11_test_edo2_personal_key_cache_valid(&p15card,
+			&personal_key));
+	assert(sc_pkcs11_test_edo2_publish_pin2_after_can(&bootstrap, &p15card)
+			== CKR_OK);
+	assert(p11card.num_slots == 2 && list_size(&virtual_slots) == 2);
+	fixture_personal_rc = SC_ERROR_INVALID_DATA;
+	/* An ambiguous graph is not exposed as a PIN2 token and does not break the
+	 * already usable CAN/PIN1 path. */
+	assert(sc_pkcs11_test_edo2_publish_pin2_after_can(&bootstrap, &p15card)
+			== CKR_OK);
+	assert(p11card.num_slots == 2);
 	fixture_pace_generation = 0;
 	cleanup_slots(&bootstrap);
 
@@ -740,6 +940,37 @@ int main(void)
 	assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
 	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
 
+	/* Reattachment can have a fresh counter baseline and no sampled EMPTY.
+	 * A transport error alone must leave the successful latch intact. */
+	sc_pkcs11_edo2_pace_try_complete(&reader, 1, SC_SUCCESS);
+	lifecycle_presence_samples[0] = SC_ERROR_READER_DETACHED;
+	lifecycle_presence_count = 1;
+	lifecycle_presence_index = 0;
+	assert(card_detect(&reader) != CKR_OK);
+	assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_SUCCEEDED);
+
+	for (unsigned int pass = 0; pass < 2; pass++) {
+		reader.flags |= SC_READER_REMOVAL_CONFIRMED;
+		lifecycle_presence_samples[0] = SC_READER_CARD_PRESENT |
+			SC_READER_REMOVAL_CONFIRMED;
+		lifecycle_presence_samples[1] = SC_READER_CARD_PRESENT;
+		lifecycle_presence_count = 2;
+		lifecycle_presence_index = 0;
+		lifecycle_connect_count = 0;
+		assert(card_detect(&reader) != CKR_OK);
+		assert(lifecycle_presence_index == 2 && lifecycle_connect_count == 1);
+		assert(!(reader.flags & SC_READER_REMOVAL_CONFIRMED));
+		if (pass == 0) {
+			assert(sc_pkcs11_edo2_pace_try_begin(&reader));
+			assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+			sc_pkcs11_edo2_pace_try_complete(&reader, 1,
+					SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
+		} else {
+			assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
+			assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+		}
+	}
+
 	/* A direct EMPTY observation through card_detect() clears a successful
 	 * latch; the same observation must never clear a failed-PACE latch. */
 	sc_pkcs11_edo2_pace_try_complete(&reader, 1, SC_SUCCESS);
@@ -756,6 +987,30 @@ int main(void)
 	assert(card_detect(&reader) == CKR_TOKEN_NOT_PRESENT);
 	assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
 	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+
+	/* NSS/Okular needs CKA_EC_PARAMS to resolve an EC private key by its
+	 * selected certificate nickname. Reproduce the post-PACE PIN2 wrapper,
+	 * where the certificate is linked by PKCS#15 ID but the cached pointer
+	 * association was absent when the key was dynamically published. */
+	{
+		static const unsigned char expected_p384_params[] = {
+			0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22
+		};
+		unsigned char params[sizeof(expected_p384_params)] = { 0 };
+		CK_ATTRIBUTE attr = { CKA_EC_PARAMS, NULL_PTR, 0 };
+
+		rv = sc_pkcs11_test_private_ec_params_by_id(&attr, 0);
+		assert(rv == CKR_OK && attr.ulValueLen == sizeof(expected_p384_params));
+		attr.pValue = params;
+		attr.ulValueLen = sizeof(params);
+		rv = sc_pkcs11_test_private_ec_params_by_id(&attr, 0);
+		assert(rv == CKR_OK && attr.ulValueLen == sizeof(params));
+		assert(memcmp(params, expected_p384_params, sizeof(params)) == 0);
+		attr.pValue = params;
+		attr.ulValueLen = sizeof(params);
+		assert(sc_pkcs11_test_private_ec_params_by_id(&attr, 1) ==
+				CKR_ATTRIBUTE_TYPE_INVALID);
+	}
 	cleanup_slots(&bootstrap);
 
 #ifdef HAVE_PTHREAD

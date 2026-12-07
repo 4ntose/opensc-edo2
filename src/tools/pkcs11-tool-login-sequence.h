@@ -1,5 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 /*
  * Generic multi-token interactive login support for pkcs11-tool.
  */

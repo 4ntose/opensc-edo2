@@ -18,4 +18,17 @@ if [[ "$ERRORS" = 1 ]]; then
 	exit 1
 fi
 
+# With glibc, verify the shared PKCS#11 module's relocations without
+# initializing the module or accessing PC/SC. Lazy loading can otherwise
+# hide missing libopensc exports until a particular card is used.
+module="${BUILD_PATH:-..}/src/pkcs11/.libs/opensc-pkcs11.so"
+if [[ -f "$module" ]] && getconf GNU_LIBC_VERSION >/dev/null 2>&1 &&
+		command -v ldd >/dev/null; then
+	if ! relocations=$(LC_ALL=C ldd -r "$module" 2>&1) ||
+			[[ "$relocations" == *"undefined symbol:"* || "$relocations" == *"not found"* ]]; then
+		printf '%s\n' "$relocations"
+		exit 1
+	fi
+fi
+
 exit $ERRORS

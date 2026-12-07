@@ -28,6 +28,10 @@
 #include "sc-pkcs11.h"
 #include "edo2-session.h"
 
+/* Opaque, process-local handles must not revive closed sessions when the
+ * allocator reuses their address. Allocation is under the PKCS#11 lock. */
+static CK_SESSION_HANDLE next_session_handle = 1;
+
 CK_RV get_session(CK_SESSION_HANDLE hSession, struct sc_pkcs11_session **session)
 {
 	*session = list_seek(&sessions, &hSession);
@@ -75,16 +79,12 @@ CK_RV C_OpenSession(CK_SLOT_ID slotID,	/* the slot's ID */
 		goto out;
 	}
 
-	/* make session handle from pointer and check its uniqueness */
-	session->handle = (CK_SESSION_HANDLE)(uintptr_t)session;
-	if (list_seek(&sessions, &session->handle) != NULL) {
-		sc_log(context, "C_OpenSession handle 0x%lx already exists", session->handle);
-
+	if (next_session_handle == CK_INVALID_HANDLE) {
 		free(session);
-
 		rv = CKR_HOST_MEMORY;
 		goto out;
 	}
+	session->handle = next_session_handle++;
 
 	session->slot = slot;
 	session->notify_callback = Notify;
@@ -153,11 +153,15 @@ CK_RV sc_pkcs11_close_all_sessions(CK_SLOT_ID slotID)
 	struct sc_pkcs11_session *session;
 	unsigned int i;
 	sc_log(context, "real C_CloseAllSessions(0x%lx) %d", slotID, list_size(&sessions));
-	for (i = 0; i < list_size(&sessions); i++) {
+	for (i = 0; i < list_size(&sessions); ) {
 		session = list_get_at(&sessions, i);
-		if (session->slot->id == slotID)
-			if ((error = sc_pkcs11_close_session(session->handle)) != CKR_OK)
-				rv = error;
+		if (session->slot->id == slotID) {
+			error = sc_pkcs11_close_session(session->handle);
+			if (error == CKR_OK)
+				continue; /* The next session now occupies this index. */
+			rv = error;
+		}
+		i++;
 	}
 	return rv;
 }
@@ -285,13 +289,32 @@ CK_RV C_GetSessionInfo(CK_SESSION_HANDLE hSession,	/* the session's handle */
 
 	slot = session->slot;
 	card_status = slot_get_card_state(slot);
-	if (!(card_status & SC_READER_CARD_PRESENT) || card_status & SC_READER_CARD_CHANGED) {
-		/* Card was removed or reinserted, invalidate all sessions */
-		if (pkcs11_edo2_slot(slot))
-			pkcs11_edo2_logout(slot, &sessions);
-		else
+	if (card_status <= 0 || !(card_status & SC_READER_CARD_PRESENT) ||
+			(card_status & SC_READER_CARD_CHANGED) ||
+			(pkcs11_edo2_slot(slot) && (card_status & (SC_READER_CARD_GENERATION_CHANGED |
+				SC_READER_REMOVAL_CONFIRMED)))) {
+		if (pkcs11_edo2_slot(slot) && slot->p11card) {
+			struct sc_pkcs11_card *card = slot->p11card;
+			size_t i;
+
+			/* Enumeration may only see the card after reinsertion. Record
+			 * absence observed here before retiring the old sessions. */
+			if (card_status == 0)
+				sc_pkcs11_edo2_pace_confirm_absence(card->reader);
+
+			/* Presence loss concerns the physical card, not the queried PIN role. */
+			sc_edo2_end_pace(card->card);
+			pkcs11_edo2_invalidate_card(slot, &sessions);
+			for (i = 0; i < list_size(&virtual_slots); i++) {
+				struct sc_pkcs11_slot *other = list_get_at(&virtual_slots, i);
+
+				if (other && other != slot && other->p11card == card)
+					sc_pkcs11_close_all_sessions(other->id);
+			}
+		} else {
 			slot->login_user = -1;
-		sc_pkcs11_close_all_sessions(session->slot->id);
+		}
+		sc_pkcs11_close_all_sessions(slot->id);
 		rv = CKR_SESSION_HANDLE_INVALID;
 		goto out;
 	}
@@ -424,6 +447,8 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 		else if (pkcs11_edo2_slot(slot)) {
 			if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1)
 				pkcs11_edo2_failed_pin1(slot, &sessions);
+			else if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN2)
+				pkcs11_edo2_failed_pin2(slot, &sessions);
 			else {
 				pkcs11_edo2_logout(slot, &sessions);
 				/* A CAN login may have established PACE before a later

@@ -1,0 +1,19 @@
+# OpenSC eDO2 changelog
+
+## v0.2.0
+
+- Enable PIN2 verification and personal-signature signing through PKCS#11.
+- Match the private key and certificate through PKCS#15 metadata; expose
+  consistent EC key parameters and fixed-width ECDSA signature lengths.
+- Invalidate stale PKCS#11 authentication and operations after loss of the
+  SSCD context. Maintain separate PIN1 and PIN2 roles.
+- Recover from card removal and reader disconnect while invalidating stale
+  sessions and retaining the failed-auto-PACE retry guard.
+- Add offline PIN2, session and application-selection regressions.
+
+- Qualify the installed Debian pair with Firefox PIN1 and pyHanko 0.38.2
+  PIN2 PAdES. Document LibreOffice and Okular limitations.
+
+## v0.1.0
+
+- e-Dowód 2.1 PIN1, PACE, ECDSA identity authentication, and browser hotplug.

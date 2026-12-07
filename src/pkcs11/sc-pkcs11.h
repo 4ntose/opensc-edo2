@@ -229,7 +229,9 @@ struct sc_pkcs11_slot {
 	int login_user;			/* Currently logged in user */
 	uint64_t edo2_pace_generation;	/* Generation authenticated in this slot. */
 	uint64_t edo2_pin1_generation;	/* PIN1 authorization generation for eDO2. */
+	uint64_t edo2_pin2_generation;	/* PIN2 authorization generation for eDO2. */
 	unsigned int edo2_role;		/* eDO2 logical token role, otherwise zero. */
+	unsigned int edo2_bootstrap_hidden;	/* Auto-PACE consumed the bootstrap CAN token. */
 	enum sc_pkcs11_edo2_pace_state edo2_auto_pace_state; /* reader-scoped. */
 	CK_SLOT_INFO slot_info;		/* Slot specific information (information about reader) */
 	CK_TOKEN_INFO token_info;	/* Token specific information (information about card) */

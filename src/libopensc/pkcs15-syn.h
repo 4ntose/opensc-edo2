@@ -71,6 +71,11 @@ int sc_pkcs15_edo2_find_identity_auth(struct sc_pkcs15_card *p15card,
 		struct sc_pkcs15_object **pin_obj);
 int sc_pkcs15_edo2_is_identity_auth_key(struct sc_pkcs15_card *p15card,
 		const struct sc_pkcs15_object *key_obj);
+int sc_pkcs15_edo2_find_personal_signature_pin(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object **pin_obj);
+int sc_pkcs15_edo2_find_personal_signature_objects(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object **pin_obj,
+		struct sc_pkcs15_object **private_key_obj);
 
 struct sc_pkcs15_emulator_handler {
 	const char *name;

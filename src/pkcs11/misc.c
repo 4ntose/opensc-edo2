@@ -202,6 +202,17 @@ CK_RV reset_login_state(struct sc_pkcs11_slot *slot, CK_RV rv)
 {
 	if (pkcs11_edo2_slot(slot)) {
 		pkcs11_edo2_sync(slot, &sessions);
+		/* A private operation rejected as unauthenticated invalidates the
+		 * local role state as well. C_GetSessionInfo reports PKCS#11/OpenSC
+		 * state, not the card's security status; retaining the role here would
+		 * falsely advertise a usable authenticated session after CKR_USER_NOT_LOGGED_IN.
+		 * Keep the other eDO2 role and the PACE/SM channel intact. */
+		if (rv == CKR_USER_NOT_LOGGED_IN) {
+			if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1)
+				pkcs11_edo2_failed_pin1(slot, &sessions);
+			else if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN2)
+				pkcs11_edo2_failed_pin2(slot, &sessions);
+		}
 		return rv;
 	}
 

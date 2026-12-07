@@ -23,9 +23,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits.h>
 #include "libopensc/log.h"
 #include "libopensc/internal.h"
 #include "libopensc/card-edo2.h"
+#include "libopensc/sm.h"
 #include "libopensc/asn1.h"
 #include "libopensc/cardctl.h"
 #include "libopensc/pkcs15-syn.h"
@@ -108,6 +110,7 @@ struct pkcs15_prkey_object {
 	 * certificate while publishing this wrapper. Bind that result to the
 	 * current PACE generation so C_Sign need not reread certificates. */
 	uint64_t			edo2_identity_pace_generation;
+	unsigned int			edo2_auth_role;
 };
 #define prv_flags		base.base.flags
 #define prv_p15obj		base.p15_object
@@ -120,6 +123,34 @@ struct pkcs15_pubkey_object {
 	struct sc_pkcs15_pubkey_info *	pub_info;	/* NULL for key extracted from cert */
 	struct sc_pkcs15_pubkey *	pub_data;
 };
+
+/* Determine an EC private key's field size without requiring the private-key
+ * token to also publish its public certificate/key object. PKCS#15 carries
+ * field_length in PrKDF; this is authoritative when present. */
+static CK_RV
+pkcs15_ec_private_field_bits(const struct sc_pkcs15_prkey_info *prv_info,
+		const struct sc_pkcs15_pubkey *pubkey, CK_ULONG *field_bits)
+{
+	size_t bits = 0;
+
+	if (!prv_info || !field_bits)
+		return CKR_ARGUMENTS_BAD;
+	if (prv_info->field_length > 0) {
+		bits = prv_info->field_length;
+	} else if (pubkey) {
+		if (pubkey->u.ec.params.field_length > 0) {
+			bits = pubkey->u.ec.params.field_length;
+		} else if (pubkey->u.ec.ecpointQ.len > 1 &&
+				(pubkey->u.ec.ecpointQ.len - 1) % 2 == 0) {
+			bits = ((pubkey->u.ec.ecpointQ.len - 1) / 2) * 8;
+		}
+	}
+	if (bits == 0 || (sizeof(CK_ULONG) < sizeof(size_t) && bits > ULONG_MAX))
+		return CKR_ATTRIBUTE_TYPE_INVALID;
+	*field_bits = (CK_ULONG)bits;
+	return CKR_OK;
+}
+
 #define pub_flags		base.base.flags
 #define pub_p15obj		base.p15_object
 #define pub_genfrom		base.related_cert
@@ -562,7 +593,11 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
 		return rv;
 	sc_log(context, "C_GetTokenInfo(%lx)", slotID);
 
-	rv = slot_get_token(slotID, &slot);
+	rv = slot_get_slot(slotID, &slot);
+	if (rv == CKR_OK && slot->edo2_bootstrap_hidden)
+		rv = CKR_TOKEN_NOT_PRESENT;
+	else if (rv == CKR_OK)
+		rv = slot_get_token(slotID, &slot);
 	if (rv != CKR_OK)   {
 		sc_log(context, "C_GetTokenInfo() get token: rv 0x%lX", rv);
 		goto out;
@@ -1416,24 +1451,20 @@ out:
 
 int slot_get_card_state(struct sc_pkcs11_slot *slot)
 {
-	struct pkcs15_fw_data *fw_data = NULL;
-	struct sc_pkcs15_card *p15card = NULL;
-	int rv = 0;
+	struct pkcs15_fw_data *fw_data;
+	struct sc_pkcs15_card *p15card;
 
-	if (slot->p11card == NULL) {
-		return 0;
-	}
+	if (!slot->p11card)
+		return SC_ERROR_INVALID_CARD;
 
-	fw_data = (struct pkcs15_fw_data *) slot->p11card->fws_data[slot->fw_data_idx];
-	if (!fw_data)
-		return 0;
-	p15card = fw_data->p15_card;
-	if (!p15card)
-		return 0;
+	fw_data = slot->p11card->fws_data[slot->fw_data_idx];
+	p15card = fw_data ? fw_data->p15_card : NULL;
+	if (!p15card || !p15card->card)
+		return SC_ERROR_INVALID_CARD;
 
-	if ((rv = sc_detect_card_presence(p15card->card->reader)) <= 0)
-		return 0;
-	return rv;
+	/* Only zero from the reader confirms absence. Keep transport errors
+	 * distinct so session invalidation cannot rearm automatic PACE on error. */
+	return sc_detect_card_presence(p15card->card->reader);
 }
 
 
@@ -1639,20 +1670,25 @@ _add_public_objects(struct sc_pkcs11_slot *slot, struct pkcs15_fw_data *fw_data)
 }
 
 static CK_RV
-pkcs15_edo2_publish_pin1_slot(struct sc_pkcs11_slot *bootstrap_slot,
+pkcs15_edo2_publish_pin_slot(struct sc_pkcs11_slot *bootstrap_slot,
 		struct pkcs15_fw_data *fw_data, struct sc_pkcs15_object *pin_obj,
-		struct sc_app_info *app_info, int fw_data_idx)
+		struct sc_app_info *app_info, int fw_data_idx, unsigned int role)
 {
 	struct sc_pkcs11_slot *pin_slot = NULL;
 	struct sc_pkcs15_auth_info *pin_info;
 	size_t i;
 	CK_RV rv;
 
-	if (!pkcs11_edo2_slot(bootstrap_slot) || !fw_data || !pin_obj ||
+	if (!pkcs11_edo2_slot(bootstrap_slot) ||
+			(role != PKCS11_EDO2_ROLE_PIN1 && role != PKCS11_EDO2_ROLE_PIN2) ||
+			!fw_data || !pin_obj ||
 			!pin_obj->data || !pin_obj->df || pin_obj->df->type != SC_PKCS15_AODF)
 		return CKR_ARGUMENTS_BAD;
 	pin_info = pin_obj->data;
-	rv = sc_edo2_set_pin1_reference(bootstrap_slot->p11card->card,
+	rv = role == PKCS11_EDO2_ROLE_PIN1 ?
+		sc_edo2_set_pin1_reference(bootstrap_slot->p11card->card,
+			pin_info->attrs.pin.reference) :
+		sc_edo2_set_pin2_reference(bootstrap_slot->p11card->card,
 			pin_info->attrs.pin.reference);
 	if (rv != SC_SUCCESS)
 		return sc_to_cryptoki_error(rv, "eDO2 PIN1 slot");
@@ -1661,7 +1697,7 @@ pkcs15_edo2_publish_pin1_slot(struct sc_pkcs11_slot *bootstrap_slot,
 		struct sc_pkcs11_slot *candidate = list_get_at(&virtual_slots, i);
 		if (candidate && candidate != bootstrap_slot &&
 				candidate->p11card == bootstrap_slot->p11card &&
-				candidate->edo2_role == PKCS11_EDO2_ROLE_PIN1) {
+				candidate->edo2_role == role) {
 			pin_slot = candidate;
 			break;
 		}
@@ -1675,12 +1711,19 @@ pkcs15_edo2_publish_pin1_slot(struct sc_pkcs11_slot *bootstrap_slot,
 		if (rv != CKR_OK)
 			return rv;
 		bootstrap_slot->p11card->num_slots++;
-		pin_slot->edo2_role = PKCS11_EDO2_ROLE_PIN1;
+		pin_slot->edo2_role = role;
+		if (role == PKCS11_EDO2_ROLE_PIN1)
+			strcpy_bp(pin_slot->token_info.label,
+				"e-Dowod SSCD (PIN1)", sizeof(pin_slot->token_info.label));
+		else if (role == PKCS11_EDO2_ROLE_PIN2)
+			strcpy_bp(pin_slot->token_info.label,
+				"e-Dowod SSCD (PIN2)", sizeof(pin_slot->token_info.label));
 		pin_slot->edo2_pace_generation = sc_edo2_pace_generation(
 				bootstrap_slot->p11card->card);
 		if (!pin_slot->edo2_pace_generation)
 			return CKR_USER_NOT_LOGGED_IN;
 		pin_slot->edo2_pin1_generation = 0;
+		pin_slot->edo2_pin2_generation = 0;
 		pin_slot->fw_data_idx = fw_data_idx;
 		_add_pin_related_objects(pin_slot, pin_obj, fw_data, NULL);
 		/* Public wrappers may already be attached to the CAN token. They are
@@ -1704,10 +1747,17 @@ pkcs15_edo2_publish_pin1_slot(struct sc_pkcs11_slot *bootstrap_slot,
 		}
 		data->auth_obj = pin_obj;
 		pin_slot->fw_data_idx = fw_data_idx;
-		pin_slot->edo2_role = PKCS11_EDO2_ROLE_PIN1;
+		pin_slot->edo2_role = role;
+		if (role == PKCS11_EDO2_ROLE_PIN1)
+			strcpy_bp(pin_slot->token_info.label,
+				"e-Dowod SSCD (PIN1)", sizeof(pin_slot->token_info.label));
+		else if (role == PKCS11_EDO2_ROLE_PIN2)
+			strcpy_bp(pin_slot->token_info.label,
+				"e-Dowod SSCD (PIN2)", sizeof(pin_slot->token_info.label));
 		pin_slot->edo2_pace_generation = sc_edo2_pace_generation(
 				bootstrap_slot->p11card->card);
 		pin_slot->edo2_pin1_generation = 0;
+		pin_slot->edo2_pin2_generation = 0;
 		if (!pin_slot->edo2_pace_generation)
 			return CKR_USER_NOT_LOGGED_IN;
 		for (i = 0; i < fw_data->num_objects; i++) {
@@ -1748,13 +1798,76 @@ pkcs15_edo2_publish_pin1_after_can(struct sc_pkcs11_slot *bootstrap_slot,
 		return sc_to_cryptoki_error(identity_rc, "eDO2 PIN1 identity resolution");
 	}
 
-	rv = pkcs15_edo2_publish_pin1_slot(bootstrap_slot, fw_data, identity_pin,
-			bootstrap_slot->app_info, bootstrap_slot->fw_data_idx);
+	rv = pkcs15_edo2_publish_pin_slot(bootstrap_slot, fw_data, identity_pin,
+			bootstrap_slot->app_info, bootstrap_slot->fw_data_idx,
+			PKCS11_EDO2_ROLE_PIN1);
 	pkcs11_edo2_safe_diagnostic("slot-registration", (long)rv,
 			(unsigned long)list_size(&virtual_slots),
 			(unsigned long)bootstrap_slot->p11card->num_slots);
 	sc_debug(context, SC_LOG_DEBUG_VERBOSE_TOOL,
 		"eDO2 PIN1 publication stage=slot-registration rv=0x%lx", rv);
+	return rv;
+}
+
+static int pkcs15_edo2_create_personal_private_key(
+		struct pkcs15_fw_data *fw_data, struct sc_pkcs15_object *p15_obj,
+		struct pkcs15_any_object **fw_obj);
+
+static CK_RV
+pkcs15_edo2_publish_pin2_after_can(struct sc_pkcs11_slot *bootstrap_slot,
+		struct pkcs15_fw_data *fw_data)
+{
+	struct sc_pkcs15_object *personal_pin = NULL, *personal_key = NULL;
+	struct pkcs15_any_object *key_wrapper = NULL;
+	unsigned int i;
+	int resolve_rc;
+	CK_RV rv;
+
+	if (!pkcs11_edo2_slot(bootstrap_slot) ||
+			bootstrap_slot->edo2_role != PKCS11_EDO2_ROLE_CAN || !fw_data ||
+			!fw_data->p15_card)
+		return CKR_ARGUMENTS_BAD;
+	resolve_rc = sc_pkcs15_edo2_find_personal_signature_objects(fw_data->p15_card,
+			&personal_pin, &personal_key);
+	if (resolve_rc == SC_ERROR_OBJECT_NOT_FOUND) {
+		/* Personal-signature credentials are optional. Do not fabricate a
+		 * token when the card has no unique personal-signature graph. */
+		pkcs11_edo2_safe_diagnostic("pin2-resolution-absent", resolve_rc, 0, 0);
+		return CKR_OK;
+	}
+	if (resolve_rc != SC_SUCCESS) {
+		pkcs11_edo2_safe_diagnostic("pin2-resolution-ambiguous", resolve_rc, 0, 0);
+		return CKR_OK;
+	}
+	/* Create only the real PKCS#15 private-key object resolved through the
+	 * personal-signature AODF → PrKDF → PuKDF/CDF graph. It is retained in
+	 * framework inventory and attached only to the PIN2 token below. */
+	for (i = 0; i < fw_data->num_objects; i++) {
+		struct pkcs15_any_object *candidate = fw_data->objects[i];
+		if (candidate && candidate->p15_object == personal_key &&
+				is_privkey(candidate)) {
+			key_wrapper = candidate;
+			break;
+		}
+	}
+	if (!key_wrapper) {
+		int create_rc = pkcs15_edo2_create_personal_private_key(fw_data,
+				personal_key, &key_wrapper);
+		if (create_rc != SC_SUCCESS) {
+			pkcs11_edo2_safe_diagnostic("pin2-key-object", create_rc, 0, 0);
+			return sc_to_cryptoki_error(create_rc, "eDO2 personal-signature key");
+		}
+	}
+	if (!key_wrapper || !key_wrapper->p15_object ||
+			((struct pkcs15_prkey_object *)key_wrapper)->edo2_auth_role !=
+				PKCS11_EDO2_ROLE_PIN2)
+		return CKR_KEY_FUNCTION_NOT_PERMITTED;
+	rv = pkcs15_edo2_publish_pin_slot(bootstrap_slot, fw_data, personal_pin,
+			bootstrap_slot->app_info, bootstrap_slot->fw_data_idx,
+			PKCS11_EDO2_ROLE_PIN2);
+	pkcs11_edo2_safe_diagnostic("pin2-slot-registration", (long)rv,
+			(unsigned long)list_size(&virtual_slots),
+			(unsigned long)bootstrap_slot->p11card->num_slots);
 	return rv;
 }
 
@@ -1805,11 +1918,50 @@ pkcs15_edo2_create_identity_private_key(struct pkcs15_fw_data *fw_data,
 			!sc_pkcs15_edo2_is_identity_auth_key(fw_data->p15_card, p15_obj) ||
 			sc_edo2_pace_generation(fw_data->p15_card->card) != generation)
 		return SC_ERROR_OBJECT_NOT_FOUND;
+	rv = sc_edo2_set_identity_key_reference(fw_data->p15_card->card,
+			((struct sc_pkcs15_prkey_info *)p15_obj->data)->key_reference);
+	if (rv != SC_SUCCESS)
+		return rv;
 	rv = __pkcs15_create_prkey_object(fw_data, p15_obj, &any_obj);
 	if (rv != SC_SUCCESS)
 		return rv;
 	((struct pkcs15_prkey_object *)any_obj)->edo2_identity_pace_generation =
 			generation;
+	((struct pkcs15_prkey_object *)any_obj)->edo2_auth_role =
+			PKCS11_EDO2_ROLE_PIN1;
+	*fw_obj = any_obj;
+	return SC_SUCCESS;
+}
+
+static int
+pkcs15_edo2_create_personal_private_key(struct pkcs15_fw_data *fw_data,
+		struct sc_pkcs15_object *p15_obj, struct pkcs15_any_object **fw_obj)
+{
+	struct pkcs15_any_object *any_obj = NULL;
+	uint64_t generation;
+	int rv;
+
+	if (!fw_data || !fw_data->p15_card || !p15_obj || !fw_obj ||
+			!fw_data->p15_card->card ||
+			fw_data->p15_card->card->type != SC_CARD_TYPE_EDO2)
+		return SC_ERROR_OBJECT_NOT_FOUND;
+	generation = sc_edo2_pace_generation(fw_data->p15_card->card);
+	if (!generation || !p15_obj->data ||
+			(p15_obj->type & SC_PKCS15_TYPE_CLASS_MASK) != SC_PKCS15_TYPE_PRKEY ||
+			!p15_obj->auth_id.len ||
+			sc_edo2_pace_generation(fw_data->p15_card->card) != generation)
+		return SC_ERROR_OBJECT_NOT_FOUND;
+	rv = sc_edo2_set_personal_key_reference(fw_data->p15_card->card,
+			((struct sc_pkcs15_prkey_info *)p15_obj->data)->key_reference);
+	if (rv != SC_SUCCESS)
+		return rv;
+	rv = __pkcs15_create_prkey_object(fw_data, p15_obj, &any_obj);
+	if (rv != SC_SUCCESS)
+		return rv;
+	((struct pkcs15_prkey_object *)any_obj)->edo2_identity_pace_generation =
+			generation;
+	((struct pkcs15_prkey_object *)any_obj)->edo2_auth_role =
+			PKCS11_EDO2_ROLE_PIN2;
 	*fw_obj = any_obj;
 	return SC_SUCCESS;
 }
@@ -1825,12 +1977,112 @@ pkcs15_edo2_identity_key_cache_valid(const struct pkcs15_prkey_object *prkey,
 		return 0;
 	generation = sc_edo2_pace_generation(p15card->card);
 	return generation != 0 &&
+			prkey->edo2_auth_role == PKCS11_EDO2_ROLE_PIN1 &&
+			prkey->edo2_identity_pace_generation == generation;
+}
+
+static int
+pkcs15_edo2_personal_key_cache_valid(const struct pkcs15_prkey_object *prkey,
+		const struct sc_pkcs15_card *p15card)
+{
+	uint64_t generation;
+
+	if (!prkey || !p15card || !p15card->card ||
+			p15card->card->type != SC_CARD_TYPE_EDO2)
+		return 0;
+	generation = sc_edo2_pace_generation(p15card->card);
+	return generation != 0 &&
+			prkey->edo2_auth_role == PKCS11_EDO2_ROLE_PIN2 &&
 			prkey->edo2_identity_pace_generation == generation;
 }
 
 #ifdef OPENSC_EDO2_PKCS11_TEST
 /* Test seam deliberately compiled only into the offline production-path test. */
 static struct pkcs15_fw_data edo2_pkcs11_test_fw_data;
+
+/* Test-only operation used by the PIN-role order harness. Unlike the normal
+ * eDO2 path helper, this deliberately does not consult the selected-AID
+ * cache: it sends one SELECT through the existing card object, transaction
+ * lock and mandatory Secure Messaging path. It is absent from the installed
+ * PKCS#11 module. */
+CK_RV
+sc_pkcs11_test_edo2_force_select_sscd(CK_SLOT_ID slot_id, int *sc_result)
+{
+	struct sc_pkcs11_slot *slot = NULL;
+	struct pkcs15_fw_data *fw_data;
+	struct sc_pkcs15_card *p15card;
+	struct sc_card *card;
+	sc_path_t path;
+	CK_RV rv;
+	int rc, unlock_rc;
+	int card_locked = 0;
+
+	if (sc_result)
+		*sc_result = SC_ERROR_INVALID_ARGUMENTS;
+	if (!sc_result)
+		return CKR_ARGUMENTS_BAD;
+	rv = sc_pkcs11_lock();
+	if (rv != CKR_OK)
+		return rv;
+	rv = slot_get_token(slot_id, &slot);
+	if (rv != CKR_OK)
+		goto out;
+	if (!pkcs11_edo2_slot(slot) ||
+			(slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 &&
+			 slot->edo2_role != PKCS11_EDO2_ROLE_PIN2) ||
+			!pkcs11_edo2_authenticated(slot) || !slot->p11card ||
+			!slot->p11card->card || slot->fw_data_idx < 0 ||
+			slot->fw_data_idx >= SC_PKCS11_FRAMEWORK_DATA_MAX_NUM ||
+			!slot->p11card->fws_data[slot->fw_data_idx]) {
+		rv = CKR_USER_NOT_LOGGED_IN;
+		goto out;
+	}
+	fw_data = slot->p11card->fws_data[slot->fw_data_idx];
+	p15card = fw_data->p15_card;
+	card = slot->p11card->card;
+	if (!p15card || p15card->card != card || !p15card->app ||
+			!slot->app_info || !p15card->app->aid.len ||
+			p15card->app->aid.len > SC_MAX_AID_SIZE ||
+			p15card->app->aid.len != slot->app_info->aid.len ||
+			memcmp(p15card->app->aid.value, slot->app_info->aid.value,
+				p15card->app->aid.len) != 0 ||
+			card->type != SC_CARD_TYPE_EDO2 ||
+			!sc_edo2_pace_is_established(card) ||
+			card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
+			(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
+				SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
+			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED)) {
+		*sc_result = SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+		rv = CKR_DEVICE_ERROR;
+		goto out;
+	}
+	memset(&path, 0, sizeof(path));
+	path.type = SC_PATH_TYPE_PATH;
+	path.count = -1;
+	path.aid = p15card->app->aid;
+	rc = sc_lock(card);
+	if (rc < 0) {
+		*sc_result = rc;
+		rv = sc_to_cryptoki_error(rc, "eDO2 diagnostic SELECT");
+		goto out;
+	}
+	card_locked = 1;
+	rc = sc_select_file(card, &path, NULL);
+	*sc_result = rc;
+	unlock_rc = sc_unlock(card);
+	card_locked = 0;
+	if (rc == SC_SUCCESS && unlock_rc < 0) {
+		rc = unlock_rc;
+		*sc_result = rc;
+	}
+	rv = rc == SC_SUCCESS ? CKR_OK :
+		sc_to_cryptoki_error(rc, "eDO2 diagnostic SELECT");
+out:
+	if (card_locked)
+		(void)sc_unlock(slot->p11card->card);
+	sc_pkcs11_unlock();
+	return rv;
+}
 
 CK_RV
 sc_pkcs11_test_edo2_publish_pin1_after_can(struct sc_pkcs11_slot *bootstrap_slot,
@@ -1841,6 +2093,33 @@ sc_pkcs11_test_edo2_publish_pin1_after_can(struct sc_pkcs11_slot *bootstrap_slot
 			&edo2_pkcs11_test_fw_data;
 	return pkcs15_edo2_publish_pin1_after_can(bootstrap_slot,
 			&edo2_pkcs11_test_fw_data);
+}
+
+CK_RV
+sc_pkcs11_test_edo2_publish_pin2_after_can(struct sc_pkcs11_slot *bootstrap_slot,
+		struct sc_pkcs15_card *p15card)
+{
+	edo2_pkcs11_test_fw_data.p15_card = p15card;
+	bootstrap_slot->p11card->fws_data[bootstrap_slot->fw_data_idx] =
+			&edo2_pkcs11_test_fw_data;
+	return pkcs15_edo2_publish_pin2_after_can(bootstrap_slot,
+			&edo2_pkcs11_test_fw_data);
+}
+
+int
+sc_pkcs11_test_edo2_personal_key_cache_valid(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object *p15_obj)
+{
+	unsigned int i;
+	if (!p15card || !p15_obj)
+		return 0;
+	for (i = 0; i < edo2_pkcs11_test_fw_data.num_objects; i++) {
+		struct pkcs15_any_object *obj = edo2_pkcs11_test_fw_data.objects[i];
+		if (obj && obj->p15_object == p15_obj && is_privkey(obj))
+			return pkcs15_edo2_personal_key_cache_valid(
+					(struct pkcs15_prkey_object *)obj, p15card);
+	}
+	return 0;
 }
 
 void
@@ -1908,13 +2187,21 @@ int
 sc_pkcs11_test_edo2_slot_has_p15_object(struct sc_pkcs11_slot *slot,
 		const struct sc_pkcs15_object *p15_obj)
 {
-	size_t i;
+	size_t i, j;
 	if (!slot || !p15_obj)
 		return 0;
 	for (i = 0; i < list_size(&slot->objects); i++) {
-		struct pkcs15_any_object *obj = list_get_at(&slot->objects, i);
-		if (obj && obj->p15_object == p15_obj)
-			return 1;
+		struct sc_pkcs11_object *slot_obj = list_get_at(&slot->objects, i);
+		/* A slot may also contain objects supplied by a test/application
+		 * wrapper. Only dereference the PKCS#15 extension after confirming that
+		 * this exact base object is owned by the PKCS#15 framework inventory. */
+		for (j = 0; slot_obj && j < edo2_pkcs11_test_fw_data.num_objects; j++) {
+			struct pkcs15_any_object *fw_obj =
+				edo2_pkcs11_test_fw_data.objects[j];
+			if (fw_obj && &fw_obj->base == slot_obj &&
+					fw_obj->p15_object == p15_obj)
+				return 1;
+		}
 	}
 	return 0;
 }
@@ -2054,7 +2341,10 @@ pkcs15_post_verify_discovery(struct sc_pkcs11_slot *slot,
 		if (p15card->card && p15card->card->type == SC_CARD_TYPE_EDO2 &&
 				slot->edo2_role == PKCS11_EDO2_ROLE_CAN) {
 			CK_RV pin_slot_rv = pkcs15_edo2_publish_pin1_after_can(slot, fw_data);
-		if (pin_slot_rv != CKR_OK)
+			if (pin_slot_rv != CKR_OK)
+				return pin_slot_rv;
+			pin_slot_rv = pkcs15_edo2_publish_pin2_after_can(slot, fw_data);
+			if (pin_slot_rv != CKR_OK)
 				return pin_slot_rv;
 		}
 	return CKR_OK;
@@ -2068,8 +2358,10 @@ pkcs15_edo2_hide_bootstrap_can_slot(struct sc_pkcs11_slot *slot)
 	 * CAN token with the post-PACE PIN1 token. */
 	slot->slot_info.flags &= ~CKF_TOKEN_PRESENT;
 	memset(&slot->token_info, 0, sizeof(slot->token_info));
+	slot->edo2_bootstrap_hidden = 1;
 	slot->edo2_pace_generation = 0;
 	slot->edo2_pin1_generation = 0;
+	slot->edo2_pin2_generation = 0;
 	slot->login_user = -1;
 }
 
@@ -2253,6 +2545,9 @@ pkcs15_create_tokens(struct sc_pkcs11_card *p11card, struct sc_app_info *app_inf
 			if (p11card->card->type == SC_CARD_TYPE_EDO2 &&
 					!strcmp(auths[i]->label, "CAN"))
 				islot->edo2_role = PKCS11_EDO2_ROLE_CAN;
+			if (p11card->card->type == SC_CARD_TYPE_EDO2 &&
+					islot->edo2_role == PKCS11_EDO2_ROLE_CAN)
+				islot->edo2_bootstrap_hidden = 0;
 			_add_pin_related_objects(islot, auths[i], fw_data, NULL);
 
 			/* Get slot to which the public objects will be associated */
@@ -2340,9 +2635,10 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 	if (pkcs11_edo2_slot(slot)) {
 		pkcs11_edo2_safe_diagnostic("pkcs15-login-enter", 0,
 				(unsigned long)slot->edo2_role, (unsigned long)userType);
-		if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 &&
+		if ((slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 ||
+				slot->edo2_role == PKCS11_EDO2_ROLE_PIN2) &&
 				!sc_edo2_pace_is_established(p15card->card)) {
-			pkcs11_edo2_safe_diagnostic("pin1-pace-precondition",
+			pkcs11_edo2_safe_diagnostic("pin-pace-precondition",
 					CKR_USER_NOT_LOGGED_IN, 0, 0);
 			return CKR_USER_NOT_LOGGED_IN;
 		}
@@ -2467,7 +2763,9 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 	sc_log(context, "PKCS15 verify PIN returned %d", rc);
 	if (pkcs11_edo2_slot(slot))
 		pkcs11_edo2_safe_diagnostic(slot->edo2_role == PKCS11_EDO2_ROLE_CAN ?
-				"can-pace-verify" : "pin1-verify", rc, 0, 0);
+				"can-pace-verify" :
+				slot->edo2_role == PKCS11_EDO2_ROLE_PIN2 ?
+				"pin2-verify" : "pin1-verify", rc, 0, 0);
 
 	if (rc != SC_SUCCESS)
 		return pkcs11_login_error(slot, rc);
@@ -4621,18 +4919,42 @@ pkcs15_prkey_get_attribute(struct sc_pkcs11_session *session,
 		} else {
 			/* Try to find public key or certificate with the public key */
 			unsigned int i;
+			int ambiguous_key = 0;
 
 			for (i = 0; i < fw_data->num_objects; i++) {
 				struct pkcs15_any_object *obj = fw_data->objects[i];
 				struct pkcs15_cert_object *cert;
 
-				if (is_cert(obj))   {
+				if (is_cert(obj) && attr->type == CKA_EC_PARAMS) {
 					cert = (struct pkcs15_cert_object*) obj;
-
-					if (cert->cert_prvkey != prkey)
+					/* A key wrapper published dynamically after PACE may not
+					 * have participated in the initial related-object binding.
+					 * Resolve a certificate by its PKCS#15 identifier as well as
+					 * by the cached pointer association. Never borrow a certificate
+					 * already bound to another private key. */
+					if (cert->cert_prvkey != prkey &&
+							(cert->cert_prvkey != NULL || !cert->cert_info ||
+							 !sc_pkcs15_compare_id(&cert->cert_info->id,
+									&prkey->prv_info->id)))
 						continue;
 
-					if (check_cert_data_read(fw_data, cert) == 0)   {
+					if (check_cert_data_read(fw_data, cert) == 0 &&
+							cert->cert_pubkey && cert->cert_pubkey->pub_data) {
+						struct sc_pkcs15_pubkey *candidate =
+								cert->cert_pubkey->pub_data;
+						if (key && key != candidate) {
+							ambiguous_key = 1;
+							key = NULL;
+							break;
+						}
+						key = candidate;
+					}
+				}
+				else if (is_cert(obj)) {
+					cert = (struct pkcs15_cert_object*) obj;
+					if (cert->cert_prvkey != prkey)
+						continue;
+					if (check_cert_data_read(fw_data, cert) == 0) {
 						key = cert->cert_pubkey->pub_data;
 						sc_log(context, "found friend certificate's public key %p", key);
 					}
@@ -4650,6 +4972,8 @@ pkcs15_prkey_get_attribute(struct sc_pkcs11_session *session,
 					}
 				}
 			}
+			if (ambiguous_key)
+				key = NULL;
 		}
 	}
 
@@ -4755,13 +5079,18 @@ pkcs15_prkey_get_attribute(struct sc_pkcs11_session *session,
 				*(CK_ULONG *) attr->pValue = 255;
 				return CKR_OK;
 			case SC_PKCS15_TYPE_PRKEY_EC:
-				if (key) {
-					if (key->u.ec.params.field_length > 0)
-						*(CK_ULONG *) attr->pValue = key->u.ec.params.field_length;
-					else
-						*(CK_ULONG *) attr->pValue = (key->u.ec.ecpointQ.len - 1) / 2 *8;
+				{
+					CK_ULONG field_bits;
+					CK_RV rv = pkcs15_ec_private_field_bits(prkey->prv_info,
+							key, &field_bits);
+					if (rv != CKR_OK)
+						return rv;
+					*(CK_ULONG *)attr->pValue = field_bits;
+					sc_log(context, "EC private key size metadata: source=%s field_bits=%lu",
+						prkey->prv_info->field_length ? "PrKDF" : "public-key",
+						(unsigned long)field_bits);
+					return CKR_OK;
 				}
-				return CKR_OK;
 			default:
 				*(CK_ULONG *) attr->pValue = prkey->prv_info->modulus_length;
 				return CKR_OK;
@@ -4794,6 +5123,108 @@ pkcs15_prkey_get_attribute(struct sc_pkcs11_session *session,
 
 	return CKR_OK;
 }
+
+#ifdef OPENSC_EDO2_PKCS11_TEST
+CK_RV
+sc_pkcs11_test_ec_private_modulus_bits(const struct sc_pkcs15_prkey_info *prv_info,
+		const struct sc_pkcs15_pubkey *pubkey, CK_ULONG *field_bits)
+{
+	struct pkcs15_fw_data fw_data = { 0 };
+	struct sc_pkcs15_card p15_card = { 0 };
+	struct sc_pkcs11_card p11card = { 0 };
+	struct sc_pkcs11_slot slot = { 0 };
+	struct sc_pkcs11_session session = { 0 };
+	struct sc_pkcs15_object p15_object = { 0 };
+	struct pkcs15_prkey_object prkey = { 0 };
+	CK_ATTRIBUTE attr;
+
+	if (!prv_info || !field_bits)
+		return CKR_ARGUMENTS_BAD;
+	fw_data.p15_card = &p15_card;
+	p11card.fws_data[0] = &fw_data;
+	slot.p11card = &p11card;
+	session.slot = &slot;
+	p15_object.type = SC_PKCS15_TYPE_PRKEY_EC;
+	prkey.prv_p15obj = &p15_object;
+	prkey.prv_info = (struct sc_pkcs15_prkey_info *)prv_info;
+	prkey.pub_data = (struct sc_pkcs15_pubkey *)pubkey;
+	attr.type = CKA_MODULUS_BITS;
+	attr.pValue = field_bits;
+	attr.ulValueLen = sizeof(*field_bits);
+	return pkcs15_prkey_get_attribute(&session, &prkey, &attr);
+}
+
+/* Reproduce a dynamically published private key whose public certificate is
+ * present in framework inventory but whose related_privkey pointer was not
+ * established during the original PKCS#15 bind. */
+CK_RV
+sc_pkcs11_test_private_ec_params_by_id(CK_ATTRIBUTE_PTR attr, int ambiguous)
+{
+	static const unsigned char p384_oid[] = { 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22 };
+	static const unsigned char p256_oid[] = { 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07 };
+	struct pkcs15_fw_data fw_data = { 0 };
+	struct sc_pkcs15_card p15_card = { 0 };
+	struct sc_pkcs11_card p11card = { 0 };
+	struct sc_pkcs11_slot slot = { 0 };
+	struct sc_pkcs11_session session = { 0 };
+	struct sc_pkcs15_prkey_info prkey_info = { 0 };
+	struct sc_pkcs15_object prkey_p15 = { .type = SC_PKCS15_TYPE_PRKEY_EC };
+	struct pkcs15_prkey_object prkey = { 0 };
+	struct sc_pkcs15_cert_info cert_info[2] = { 0 };
+	struct sc_pkcs15_cert cert_data[2] = { 0 };
+	struct sc_pkcs15_object cert_p15[2] = {
+		{ .type = SC_PKCS15_TYPE_CERT_X509 },
+		{ .type = SC_PKCS15_TYPE_CERT_X509 }
+	};
+	struct sc_pkcs15_pubkey pubkey_data[2] = { 0 };
+	struct sc_algorithm_id algorithm_id[2] = { 0 };
+	struct sc_pkcs15_object pubkey_p15[2] = {
+		{ .type = SC_PKCS15_TYPE_PUBKEY_EC },
+		{ .type = SC_PKCS15_TYPE_PUBKEY_EC }
+	};
+	struct sc_pkcs15_pubkey_info pubkey_info[2] = { 0 };
+	struct pkcs15_pubkey_object pubkey_object[2] = { 0 };
+	struct pkcs15_cert_object cert_object[2] = { 0 };
+	struct pkcs15_any_object *objects[3];
+	unsigned int i, count = ambiguous ? 2 : 1;
+	unsigned char id = 0x42;
+
+	if (!attr || attr->type != CKA_EC_PARAMS)
+		return CKR_ARGUMENTS_BAD;
+	prkey_info.id.len = 1;
+	prkey_info.id.value[0] = id;
+	prkey.prv_p15obj = &prkey_p15;
+	prkey.prv_info = &prkey_info;
+	for (i = 0; i < count; i++) {
+		cert_info[i].id = prkey_info.id;
+		pubkey_info[i].id = prkey_info.id;
+		pubkey_data[i].algorithm = SC_ALGORITHM_EC;
+		pubkey_data[i].alg_id = &algorithm_id[i];
+		pubkey_data[i].u.ec.params.der.value = (unsigned char *)
+				(i == 0 ? p384_oid : p256_oid);
+		pubkey_data[i].u.ec.params.der.len =
+				i == 0 ? sizeof(p384_oid) : sizeof(p256_oid);
+		pubkey_object[i].base.p15_object = &pubkey_p15[i];
+		pubkey_object[i].pub_info = &pubkey_info[i];
+		pubkey_object[i].pub_data = &pubkey_data[i];
+		cert_object[i].base.p15_object = &cert_p15[i];
+		cert_object[i].cert_info = &cert_info[i];
+		cert_object[i].cert_data = &cert_data[i];
+		cert_object[i].cert_pubkey = &pubkey_object[i];
+	}
+	objects[0] = &prkey.base;
+	for (i = 0; i < count; i++)
+		objects[i + 1] = &cert_object[i].base;
+	fw_data.p15_card = &p15_card;
+	fw_data.num_objects = count + 1;
+	for (i = 0; i < fw_data.num_objects; i++)
+		fw_data.objects[i] = objects[i];
+	p11card.fws_data[0] = &fw_data;
+	slot.p11card = &p11card;
+	session.slot = &slot;
+	return pkcs15_prkey_get_attribute(&session, &prkey, attr);
+}
+#endif
 
 
 
@@ -4863,12 +5294,15 @@ pkcs15_prkey_sign(struct sc_pkcs11_session *session, void *obj,
 	if (!fw_data->p15_card)
 		return sc_to_cryptoki_error(SC_ERROR_INVALID_CARD, "C_Sign");
 	if (pkcs11_edo2_slot(session->slot)) {
-		if (session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 ||
-				session->slot->login_user != CKU_USER ||
+		if (session->slot->login_user != CKU_USER ||
 				!pkcs11_edo2_authenticated(session->slot))
 			return CKR_USER_NOT_LOGGED_IN;
-		if (!pkcs15_edo2_identity_key_cache_valid(prkey,
-				fw_data->p15_card))
+		if ((session->slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 &&
+				!pkcs15_edo2_identity_key_cache_valid(prkey, fw_data->p15_card)) ||
+			(session->slot->edo2_role == PKCS11_EDO2_ROLE_PIN2 &&
+				!pkcs15_edo2_personal_key_cache_valid(prkey, fw_data->p15_card)) ||
+			(session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 &&
+				session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN2))
 			return CKR_KEY_FUNCTION_NOT_PERMITTED;
 	}
 

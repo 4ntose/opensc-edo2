@@ -1,5 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 #ifndef OPENSC_PKCS11_EDO2_SESSION_H
 #define OPENSC_PKCS11_EDO2_SESSION_H
 
@@ -30,14 +28,16 @@ pkcs11_login_error(const struct sc_pkcs11_slot *slot, int result)
 enum {
 	PKCS11_EDO2_ROLE_UNSET = 0,
 	PKCS11_EDO2_ROLE_CAN = 1,
-	PKCS11_EDO2_ROLE_PIN1 = 2
+	PKCS11_EDO2_ROLE_PIN1 = 2,
+	PKCS11_EDO2_ROLE_PIN2 = 3
 };
 
 static inline int
 pkcs11_edo2_pin_cache_allowed(const struct sc_pkcs11_slot *slot)
 {
 	return !pkcs11_edo2_slot(slot) ||
-		slot->edo2_role != PKCS11_EDO2_ROLE_PIN1;
+		(slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 &&
+		 slot->edo2_role != PKCS11_EDO2_ROLE_PIN2);
 }
 
 static inline CK_FLAGS
@@ -62,6 +62,7 @@ pkcs11_edo2_invalidate(struct sc_pkcs11_slot *slot, list_t *session_list)
 
 	slot->edo2_pace_generation = 0;
 	slot->edo2_pin1_generation = 0;
+	slot->edo2_pin2_generation = 0;
 	slot->login_user = -1;
 	pop_all_login_states(slot);
 	for (i = 0; i < list_size(session_list); i++) {
@@ -97,7 +98,7 @@ pkcs11_edo2_invalidate_card(struct sc_pkcs11_slot *slot, list_t *session_list)
 }
 
 static inline void
-pkcs11_edo2_sync(struct sc_pkcs11_slot *slot, list_t *session_list)
+pkcs11_edo2_sync_generation(struct sc_pkcs11_slot *slot, list_t *session_list)
 {
 	uint64_t generation;
 
@@ -106,9 +107,24 @@ pkcs11_edo2_sync(struct sc_pkcs11_slot *slot, list_t *session_list)
 	generation = sc_edo2_pace_generation(slot->p11card->card);
 	if (slot->edo2_pace_generation == generation)
 		return;
-	if (!generation)
+	if (!generation) {
 		sc_edo2_end_pace(slot->p11card->card);
-	pkcs11_edo2_invalidate_card(slot, session_list);
+		pkcs11_edo2_invalidate_card(slot, session_list);
+	} else {
+		size_t i;
+
+		/* A stale slot can be queried after a different slot has already
+		 * logged in on the replacement channel. Preserve the new login. */
+		for (i = 0; i < list_size(&virtual_slots); i++) {
+			struct sc_pkcs11_slot *other = list_get_at(&virtual_slots, i);
+
+			if (other && other != slot && other->p11card == slot->p11card &&
+					other->edo2_pace_generation &&
+					other->edo2_pace_generation != generation)
+				pkcs11_edo2_invalidate(other, session_list);
+		}
+		pkcs11_edo2_invalidate(slot, session_list);
+	}
 }
 
 static inline CK_RV
@@ -123,8 +139,17 @@ pkcs11_edo2_record_login(struct sc_pkcs11_slot *slot)
 			return CKR_USER_NOT_LOGGED_IN;
 		}
 		slot->edo2_pin1_generation = slot->edo2_pace_generation;
+		slot->edo2_pin2_generation = 0;
+	} else if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN2) {
+		if (!sc_edo2_pin2_is_authenticated(slot->p11card->card)) {
+			slot->edo2_pace_generation = 0;
+			return CKR_USER_NOT_LOGGED_IN;
+		}
+		slot->edo2_pin2_generation = slot->edo2_pace_generation;
+		slot->edo2_pin1_generation = 0;
 	} else {
 		slot->edo2_pin1_generation = 0;
+		slot->edo2_pin2_generation = 0;
 	}
 	return CKR_OK;
 }
@@ -133,13 +158,21 @@ static inline void
 pkcs11_edo2_logout(struct sc_pkcs11_slot *slot, list_t *session_list)
 {
 	size_t i;
-	if (slot && slot->edo2_role == PKCS11_EDO2_ROLE_PIN1) {
+	if (slot && (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 ||
+			slot->edo2_role == PKCS11_EDO2_ROLE_PIN2)) {
 		/* PIN1 logout is separate from CAN/PACE. Clear PKCS#11 authorization
 		 * and active operations while keeping the current protected channel so
 		 * applications can authenticate PIN1 again without restarting. */
-		slot->edo2_pin1_generation = 0;
+		int is_pin1 = slot->edo2_role == PKCS11_EDO2_ROLE_PIN1;
+		if (is_pin1)
+			slot->edo2_pin1_generation = 0;
+		else
+			slot->edo2_pin2_generation = 0;
 		slot->login_user = -1;
-		sc_edo2_clear_pin1_authentication(slot->p11card->card);
+		if (is_pin1)
+			sc_edo2_clear_pin1_authentication(slot->p11card->card);
+		else
+			sc_edo2_clear_pin2_authentication(slot->p11card->card);
 		pop_all_login_states(slot);
 		for (i = 0; i < list_size(session_list); i++) {
 			struct sc_pkcs11_session *session = list_get_at(session_list, i);
@@ -163,6 +196,30 @@ pkcs11_edo2_failed_pin1(struct sc_pkcs11_slot *slot, list_t *session_list)
 	if (!slot || slot->edo2_role != PKCS11_EDO2_ROLE_PIN1)
 		return;
 	slot->edo2_pin1_generation = 0;
+	if (slot->p11card && slot->p11card->card)
+		sc_edo2_clear_pin1_authentication(slot->p11card->card);
+	slot->login_user = -1;
+	pop_all_login_states(slot);
+	for (i = 0; i < list_size(session_list); i++) {
+		struct sc_pkcs11_session *session = list_get_at(session_list, i);
+		size_t op;
+		if (session->slot != slot)
+			continue;
+		for (op = 0; op < SC_PKCS11_OPERATION_MAX; op++)
+			sc_pkcs11_release_operation(&session->operation[op]);
+	}
+}
+
+static inline void
+pkcs11_edo2_failed_pin2(struct sc_pkcs11_slot *slot, list_t *session_list)
+{
+	size_t i;
+
+	if (!slot || slot->edo2_role != PKCS11_EDO2_ROLE_PIN2)
+		return;
+	slot->edo2_pin2_generation = 0;
+	if (slot->p11card && slot->p11card->card)
+		sc_edo2_clear_pin2_authentication(slot->p11card->card);
 	slot->login_user = -1;
 	pop_all_login_states(slot);
 	for (i = 0; i < list_size(session_list); i++) {
@@ -188,16 +245,48 @@ pkcs11_edo2_authenticated(const struct sc_pkcs11_slot *slot)
 	if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1)
 		return slot->edo2_pin1_generation == current &&
 			sc_edo2_pin1_is_authenticated(slot->p11card->card);
+	if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN2)
+		return slot->edo2_pin2_generation == current &&
+			sc_edo2_pin2_is_authenticated(slot->p11card->card);
 	return 1;
+}
+
+static inline void
+pkcs11_edo2_sync_role(struct sc_pkcs11_slot *slot, list_t *session_list)
+{
+	if (slot->login_user != CKU_USER || pkcs11_edo2_authenticated(slot))
+		return;
+	if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1)
+		pkcs11_edo2_failed_pin1(slot, session_list);
+	else if (slot->edo2_role == PKCS11_EDO2_ROLE_PIN2)
+		pkcs11_edo2_failed_pin2(slot, session_list);
+}
+
+/* Reconcile all roles of this card under the PKCS#11 lock. A SELECT during
+ * another role's login can clear an older permission without ending PACE. */
+static inline void
+pkcs11_edo2_sync(struct sc_pkcs11_slot *slot, list_t *session_list)
+{
+	size_t i;
+
+	if (!pkcs11_edo2_slot(slot))
+		return;
+	pkcs11_edo2_sync_generation(slot, session_list);
+	pkcs11_edo2_sync_role(slot, session_list);
+	for (i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *other = list_get_at(&virtual_slots, i);
+
+		if (other && other != slot && other->p11card == slot->p11card)
+			pkcs11_edo2_sync_role(other, session_list);
+	}
 }
 
 static inline int
 pkcs11_edo2_can_discover(const struct sc_pkcs11_slot *slot,
 		const struct sc_pkcs15_object *object)
 {
-	/* CAN grants transport access only. A private EC key may be retained in
-	 * framework data for the separately authenticated PIN1 token, but must
-	 * never be discoverable through the CAN token. */
+	/* CAN grants transport access only. Private keys are exposed only through
+	 * the role-matched PIN token; they are never discoverable through CAN. */
 	unsigned int type = object->type & SC_PKCS15_TYPE_CLASS_MASK;
 
 	if (!pkcs11_edo2_slot(slot))
@@ -205,7 +294,8 @@ pkcs11_edo2_can_discover(const struct sc_pkcs11_slot *slot,
 	if (type == SC_PKCS15_TYPE_SKEY)
 		return 0;
 	if (type == SC_PKCS15_TYPE_PRKEY)
-		return slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 &&
+		return (slot->edo2_role == PKCS11_EDO2_ROLE_PIN1 ||
+			slot->edo2_role == PKCS11_EDO2_ROLE_PIN2) &&
 			(object->flags & SC_PKCS15_CO_FLAG_PRIVATE) != 0;
 	return (object->flags & SC_PKCS15_CO_FLAG_PRIVATE) == 0;
 }

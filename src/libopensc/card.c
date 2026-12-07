@@ -31,6 +31,7 @@
 #include <limits.h>
 
 #include "reader-tr03119.h"
+#include "card-edo2.h"
 #include "internal.h"
 #include "asn1.h"
 #include "common/compat_strlcpy.h"
@@ -446,6 +447,8 @@ int sc_reset(sc_card_t *card, int do_cold_reset)
 	r = card->reader->ops->reset(card->reader, do_cold_reset);
 	if (r == SC_SUCCESS && card->reset_callback)
 		card->reset_callback(card);
+	else if (r != SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2)
+		sc_edo2_end_pace(card);
 #ifdef ENABLE_SM
 	if (r == SC_SUCCESS) {
 		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
@@ -495,6 +498,14 @@ int sc_lock(sc_card_t *card)
 		sc_log(card->ctx, "unable to release card->mutex lock");
 		r = r != SC_SUCCESS ? r : r2;
 	}
+
+	/* PC/SC can report a reset/reattach and then fail to obtain a new
+	 * transaction. In that case the success-only reader callback cannot
+	 * retire the old eDO2 channel. Leave it fail-closed. */
+	if (r != SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2 &&
+			(was_reset || r == SC_ERROR_CARD_REMOVED ||
+			 r == SC_ERROR_CARD_NOT_PRESENT || r == SC_ERROR_READER_DETACHED))
+		sc_edo2_end_pace(card);
 
 	if (r == 0 && was_reset > 0) {
 #ifdef ENABLE_SM

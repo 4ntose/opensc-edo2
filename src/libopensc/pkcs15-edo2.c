@@ -1,5 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 /* PKCS#15 bootstrap for Polish e-Dowod 2.1.
  * The SSCD application is protected by PACE, so expose only the CAN
  * authentication object before login. After successful PACE, defer to the
@@ -247,6 +245,23 @@ sc_pkcs15_edo2_object_matches_login(const struct sc_pkcs15_card *p15card,
 
 #ifdef ENABLE_OPENSSL
 static int
+edo2_pin2_metadata_supported(const struct sc_pkcs15_auth_info *auth)
+{
+	const unsigned int required_flags = SC_PKCS15_PIN_FLAG_LOCAL |
+		SC_PKCS15_PIN_FLAG_INITIALIZED | SC_PKCS15_PIN_FLAG_NEEDS_PADDING |
+		SC_PKCS15_PIN_FLAG_EXCHANGE_REF_DATA;
+
+	return auth && auth->auth_type == SC_PKCS15_PIN_AUTH_TYPE_PIN &&
+		auth->attrs.pin.reference > 0 && auth->attrs.pin.reference <= 0xff &&
+		auth->attrs.pin.type == SC_PKCS15_PIN_TYPE_ASCII_NUMERIC &&
+		auth->attrs.pin.min_length == 6 && auth->attrs.pin.max_length == 6 &&
+		auth->attrs.pin.stored_length == 8 && auth->attrs.pin.pad_char == 0x00 &&
+		(auth->attrs.pin.flags & required_flags) == required_flags &&
+		!(auth->attrs.pin.flags & (SC_PKCS15_PIN_FLAG_SO_PIN |
+			SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN));
+}
+
+static int
 edo2_cert_is_identity_auth(struct sc_pkcs15_card *p15card,
 		struct sc_pkcs15_object *cert_obj)
 {
@@ -294,6 +309,53 @@ out:
 	X509_free(x509);
 	CERTIFICATEPOLICIES_free(policies);
 	EXTENDED_KEY_USAGE_free(eku);
+	ASN1_BIT_STRING_free(usage);
+	sc_pkcs15_free_certificate(cert);
+	return result;
+}
+
+static int
+edo2_cert_is_personal_signature(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object *cert_obj)
+{
+	struct sc_pkcs15_cert_info *cert_info;
+	struct sc_pkcs15_cert *cert = NULL;
+	const unsigned char *cursor;
+	X509 *x509 = NULL;
+	CERTIFICATEPOLICIES *policies = NULL;
+	ASN1_BIT_STRING *usage = NULL;
+	int result = 0, has_policy = 0, i;
+
+	if (!p15card || !cert_obj || !cert_obj->data)
+		return 0;
+	cert_info = cert_obj->data;
+	if (sc_pkcs15_read_certificate(p15card, cert_info, 0, &cert) != SC_SUCCESS ||
+		!cert || !cert->data.value || !cert->data.len || cert->data.len > 16384)
+		goto out;
+	cursor = cert->data.value;
+	x509 = d2i_X509(NULL, &cursor, (long)cert->data.len);
+	if (!x509 || cursor != cert->data.value + cert->data.len)
+		goto out;
+	policies = X509_get_ext_d2i(x509, NID_certificate_policies, NULL, NULL);
+	usage = X509_get_ext_d2i(x509, NID_key_usage, NULL, NULL);
+	if (!policies || !usage)
+		goto out;
+	for (i = 0; i < sk_POLICYINFO_num(policies); i++) {
+		POLICYINFO *policy = sk_POLICYINFO_value(policies, i);
+		char oid[128];
+		if (policy && policy->policyid &&
+				OBJ_obj2txt(oid, sizeof(oid), policy->policyid, 1) > 0 &&
+				strcmp(oid, "1.2.616.1.101.5.2.1.1.1.2") == 0)
+			has_policy = 1;
+	}
+	/* The personal-signature profile is identified by policy .2 and the
+	 * contentCommitment Key Usage bit. It does not require an EKU extension. */
+	result = has_policy && ASN1_BIT_STRING_get_bit(usage, 1);
+out:
+	if (cert && cert->data.value)
+		OPENSSL_cleanse(cert->data.value, cert->data.len);
+	X509_free(x509);
+	CERTIFICATEPOLICIES_free(policies);
 	ASN1_BIT_STRING_free(usage);
 	sc_pkcs15_free_certificate(cert);
 	return result;
@@ -399,6 +461,106 @@ sc_pkcs15_edo2_is_identity_auth_key(struct sc_pkcs15_card *p15card,
 		(key_info->usage & (SC_PKCS15_PRKEY_USAGE_SIGN |
 			SC_PKCS15_PRKEY_USAGE_SIGNRECOVER |
 			SC_PKCS15_PRKEY_USAGE_NONREPUDIATION));
+}
+
+int
+sc_pkcs15_edo2_find_personal_signature_objects(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object **pin_obj,
+		struct sc_pkcs15_object **private_key_obj)
+{
+#ifdef ENABLE_OPENSSL
+	struct sc_pkcs15_object *auth_obj, *candidate = NULL, *candidate_key = NULL;
+	unsigned int matches = 0;
+
+	if (pin_obj)
+		*pin_obj = NULL;
+	if (private_key_obj)
+		*private_key_obj = NULL;
+	if (!p15card || !p15card->card || !pin_obj || !private_key_obj ||
+		p15card->card->type != SC_CARD_TYPE_EDO2 ||
+		!sc_edo2_pace_is_established(p15card->card))
+		return SC_ERROR_INVALID_ARGUMENTS;
+	for (auth_obj = p15card->obj_list; auth_obj; auth_obj = auth_obj->next) {
+		struct sc_pkcs15_auth_info *auth;
+		struct sc_pkcs15_object *key_obj;
+		struct sc_pkcs15_object *signature_key = NULL;
+		unsigned int private_links = 0, signature_keys = 0;
+
+		if (!auth_obj->df || auth_obj->df->type != SC_PKCS15_AODF ||
+				!auth_obj->data ||
+				(auth_obj->type & SC_PKCS15_TYPE_CLASS_MASK) != SC_PKCS15_TYPE_AUTH)
+			continue;
+		auth = auth_obj->data;
+		if (!edo2_pin2_metadata_supported(auth) || !auth->auth_id.len)
+			continue;
+		for (key_obj = p15card->obj_list; key_obj; key_obj = key_obj->next) {
+			struct sc_pkcs15_prkey_info *key_info;
+			struct sc_pkcs15_object *other;
+			unsigned int public_links = 0, certificate_links = 0;
+			int signature_certificate = 0;
+
+			if (!key_obj->df || key_obj->df->type != SC_PKCS15_PRKDF ||
+					!key_obj->data ||
+					(key_obj->type & SC_PKCS15_TYPE_CLASS_MASK) != SC_PKCS15_TYPE_PRKEY ||
+					!sc_pkcs15_compare_id(&key_obj->auth_id, &auth->auth_id))
+				continue;
+			private_links++;
+			key_info = key_obj->data;
+			for (other = p15card->obj_list; other; other = other->next) {
+				if (!other->data)
+					continue;
+				if (other->df && other->df->type == SC_PKCS15_PUKDF &&
+						(other->type & SC_PKCS15_TYPE_CLASS_MASK) == SC_PKCS15_TYPE_PUBKEY &&
+						sc_pkcs15_compare_id(&((struct sc_pkcs15_pubkey_info *)other->data)->id,
+							&key_info->id))
+					public_links++;
+				if (other->df && other->df->type == SC_PKCS15_CDF &&
+						(other->type & SC_PKCS15_TYPE_CLASS_MASK) == SC_PKCS15_TYPE_CERT &&
+						sc_pkcs15_compare_id(&((struct sc_pkcs15_cert_info *)other->data)->id,
+							&key_info->id)) {
+					certificate_links++;
+					if (edo2_cert_is_personal_signature(p15card, other))
+						signature_certificate++;
+				}
+			}
+			if (public_links == 1 && certificate_links == 1 &&
+					signature_certificate == 1 && key_info->native &&
+					key_info->field_length == 384 &&
+					(key_info->usage & (SC_PKCS15_PRKEY_USAGE_SIGN |
+						SC_PKCS15_PRKEY_USAGE_SIGNRECOVER |
+						SC_PKCS15_PRKEY_USAGE_NONREPUDIATION))) {
+				signature_keys++;
+				signature_key = key_obj;
+			}
+		}
+		if (private_links == 1 && signature_keys == 1) {
+			candidate = auth_obj;
+			candidate_key = signature_key;
+			matches++;
+		}
+	}
+	if (matches != 1)
+		return matches ? SC_ERROR_INVALID_DATA : SC_ERROR_OBJECT_NOT_FOUND;
+	*pin_obj = candidate;
+	*private_key_obj = candidate_key;
+	return SC_SUCCESS;
+#else
+	(void)p15card;
+	if (pin_obj)
+		*pin_obj = NULL;
+	if (private_key_obj)
+		*private_key_obj = NULL;
+	return SC_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+int
+sc_pkcs15_edo2_find_personal_signature_pin(struct sc_pkcs15_card *p15card,
+		struct sc_pkcs15_object **pin_obj)
+{
+	struct sc_pkcs15_object *private_key = NULL;
+	return sc_pkcs15_edo2_find_personal_signature_objects(p15card, pin_obj,
+			&private_key);
 }
 
 static void

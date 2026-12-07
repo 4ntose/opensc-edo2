@@ -2,9 +2,11 @@
 
 [English documentation](README.md)
 
+[Roadmapa projektu](ROADMAP.md)
+
 Eksperymentalna obsługa polskiego dowodu osobistego z warstwą elektroniczną (e-Dowód 2.1) w systemie Linux, oparta na [OpenSC 0.27.1](https://github.com/OpenSC/OpenSC/tree/0.27.1).
 
-**Status:** wersja rozwojowa przygotowywana do wydania v0.1.0. Projekt niezależny, nie jest oficjalnym wydaniem OpenSC ani oprogramowaniem polskiej administracji publicznej.
+**Status:** kwalifikacja v0.2.0 zakończona. Projekt jest niezależnym forkiem OpenSC.
 
 ## Funkcje
 
@@ -15,7 +17,7 @@ Eksperymentalna obsługa polskiego dowodu osobistego z warstwą elektroniczną (
 - Opcjonalne automatyczne PACE z CAN i dokładną nazwą czytnika.
 - Kontrola cyklu życia sesji i zabezpieczenia przed automatycznym ponawianiem wrażliwych poleceń uwierzytelniających.
 
-Implementację roboczą testowano z polskim e-Dowodem i czytnikiem REINER SCT cyberJack RFID basis, również podczas uwierzytelniania w Firefoxie. Czysta kopia publikacyjna przeszła kompilację i 34 testy automatyczne na Debianie 13. Polecenie `make distcheck` również zakończyło się pomyślnie, z jednym pominiętym testem wątków pochodzącym z OpenSC. Test sprzętowy tej kopii na niezależnym notebooku jest jeszcze przed nami.
+Pakiety Debiana zakwalifikowano z Firefoxem (PIN1) i pyHanko 0.38.2 (PIN2, PAdES) przez systemowy moduł PKCS#11. Zobacz [instrukcję użytkownika](README.edo2.md) i [informacje o wydaniu](RELEASE-NOTES-0.2.0.md).
 
 ## Kompilacja na Debianie 13
 
@@ -82,7 +84,7 @@ W profilu testowym przejdź do Ustawienia → Prywatność i bezpieczeństwo →
 ## Ograniczenia i bezpieczeństwo
 
 - Oprogramowanie eksperymentalne, niezalecane do zastosowań produkcyjnych ani krytycznych procesów uwierzytelniania.
-- Obecny zakres obejmuje PIN1 i uwierzytelnianie tożsamości. Nie deklarujemy obsługi PIN2, podpisu osobistego ani podpisu kwalifikowanego.
+- PIN1 służy do uwierzytelniania tożsamości. Podpis osobisty PIN2 potwierdzono przez PKCS#11 i pyHanko. Poprawność podpisu ODT w LibreOffice pozostaje niepotwierdzona, a finalizacja podpisu PDF w Okularze zakończyła się błędem. Podpis kwalifikowany jest poza zakresem.
 - Nie potwierdzono zgodności ze wszystkimi generacjami kart, czytnikami, dystrybucjami i aplikacjami.
 - Pełny audyt kryptograficzny i bezpieczeństwa oraz testy regresji innych sterowników OpenSC pozostają do wykonania.
 - Niektóre ścieżki diagnostyczne tymczasowo podnoszą poziom logowania; opcjonalna diagnostyka PKCS#11 zapisuje na standardowe wyjście. Uporządkowanie tych mechanizmów jest planowane.

@@ -1,5 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
-
 /* Hardware-independent tests of the opt-in Secure Messaging failure latch. */
 #ifdef HAVE_CONFIG_H
 #include "config.h"
@@ -15,6 +13,7 @@ static int transmit_count;
 static int transmit_result;
 static int unwrap_result;
 static int reset_result;
+static int lock_reports_reset;
 
 static int mock_transmit(sc_reader_t *reader, sc_apdu_t *apdu)
 {
@@ -30,6 +29,17 @@ static int mock_transmit(sc_reader_t *reader, sc_apdu_t *apdu)
 static int mock_lock(sc_reader_t *reader)
 {
 	(void)reader;
+	if (lock_reports_reset) {
+		lock_reports_reset = 0;
+		return SC_ERROR_CARD_RESET;
+	}
+	return SC_SUCCESS;
+}
+
+static int mock_lost_sm(sc_card_t *card, int was_reset)
+{
+	assert(was_reset > 0);
+	card->sm_ctx.sm_mode = SM_MODE_NONE;
 	return SC_SUCCESS;
 }
 
@@ -228,6 +238,19 @@ int main(void)
 			== SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
 	assert(card.sm_ctx.sm_flags & SC_SM_FLAGS_FAILED);
 	assert(transmit_count == before);
+
+	/* Recovering the transaction after a reader reset must not send an
+	 * eDO2 operation prepared for the prior software SM channel. */
+	card.type = SC_CARD_TYPE_EDO2;
+	card.ops->card_reader_lock_obtained = mock_lost_sm;
+	card.sm_ctx.sm_flags = SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_REQUIRED;
+	card.sm_ctx.sm_mode = SM_MODE_TRANSMIT;
+	lock_reports_reset = 1;
+	assert(transmit_case2(&card, 0xB0, 0) == SC_ERROR_CARD_RESET_REQUIRED);
+	assert(transmit_count == before && card.lock_count == 0);
+	assert(card.sm_ctx.sm_mode == SM_MODE_NONE);
+	card.type = 0;
+	card.ops->card_reader_lock_obtained = NULL;
 
 	/* Reader-managed channels and other non-opted-in cards retain core behavior. */
 	card.sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED

@@ -494,7 +494,9 @@ C_FindObjects(CK_SESSION_HANDLE hSession,	/* the session's handle */
 
 	*pulObjectCount = to_return;
 
-	memcpy(phObject, &operation->handles[operation->current_handle], to_return * sizeof(CK_OBJECT_HANDLE));
+	if (to_return > 0)
+		memcpy(phObject, &operation->handles[operation->current_handle],
+				to_return * sizeof(CK_OBJECT_HANDLE));
 
 	operation->current_handle += to_return;
 
@@ -678,7 +680,8 @@ C_SignInit(CK_SESSION_HANDLE hSession,		/* the session's handle */
 		goto out;
 	}
 	if (pkcs11_edo2_slot(session->slot) &&
-			(session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 ||
+			((session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN1 &&
+			  session->slot->edo2_role != PKCS11_EDO2_ROLE_PIN2) ||
 			 !pkcs11_edo2_authenticated(session->slot))) {
 		rv = CKR_USER_NOT_LOGGED_IN;
 		goto out;
@@ -718,7 +721,7 @@ C_Sign(CK_SESSION_HANDLE hSession,		/* the session's handle */
 {
 	CK_RV rv;
 	struct sc_pkcs11_session *session;
-	CK_ULONG length;
+	CK_ULONG length = 0;
 
 	rv = sc_pkcs11_lock();
 	if (rv != CKR_OK)
@@ -735,6 +738,8 @@ C_Sign(CK_SESSION_HANDLE hSession,		/* the session's handle */
 	 * below. */
 	if ((rv = sc_pkcs11_sign_size(session, &length)) != CKR_OK)
 		goto out;
+	sc_log(context, "C_Sign size preflight: required=%lu capacity=%lu",
+			(unsigned long)length, (unsigned long)*pulSignatureLen);
 
 	if (pSignature == NULL || length > *pulSignatureLen) {
 		*pulSignatureLen = length;
@@ -747,6 +752,11 @@ C_Sign(CK_SESSION_HANDLE hSession,		/* the session's handle */
 		rv = restore_login_state(session->slot);
 		if (rv == CKR_OK)
 			rv = sc_pkcs11_sign_final(session, pSignature, pulSignatureLen);
+		rv = reset_login_state(session->slot, rv);
+	} else if (pkcs11_edo2_slot(session->slot) &&
+			rv == CKR_USER_NOT_LOGGED_IN) {
+		/* Sign-update is normally local hashing, but if the backend rejects
+		 * authorization here, keep the eDO2 slot state consistent too. */
 		rv = reset_login_state(session->slot, rv);
 	}
 

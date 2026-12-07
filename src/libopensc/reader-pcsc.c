@@ -448,6 +448,12 @@ static int refresh_attributes(sc_reader_t *reader)
 			}
 			reader->flags &= ~SC_READER_CARD_PRESENT;
 			reader->flags |= SC_READER_REMOVED;
+			if (rv == (LONG)SCARD_E_UNKNOWN_READER
+#ifdef SCARD_E_NO_READERS_AVAILABLE
+					|| rv == (LONG)SCARD_E_NO_READERS_AVAILABLE
+#endif
+					)
+				reader->flags |= SC_READER_REMOVAL_CONFIRMED;
 			priv->gpriv->removed_reader = reader;
 			sc_debug(reader->ctx, SC_LOG_DEBUG_NORMAL,
 				"PC/SC lifecycle: status=reader-unavailable; card absence is not inferred from event counter");
@@ -749,7 +755,7 @@ static int pcsc_disconnect(sc_reader_t * reader)
 			priv->pcsc_card = 0;
 		}
 	}
-	reader->flags &= SC_READER_REMOVED;
+	reader->flags &= SC_READER_REMOVED | SC_READER_REMOVAL_CONFIRMED;
 	return SC_SUCCESS;
 }
 
@@ -1507,6 +1513,10 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 					}
 
 					reader->flags |= SC_READER_REMOVED;
+#ifdef SCARD_E_NO_READERS_AVAILABLE
+					if (rv == (LONG)SCARD_E_NO_READERS_AVAILABLE)
+						reader->flags |= SC_READER_REMOVAL_CONFIRMED;
+#endif
 					gpriv->removed_reader = reader;
 				}
 			}
@@ -1570,6 +1580,8 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 				if (reader->flags & SC_READER_REMOVED) {
 					reader->flags &= ~SC_READER_REMOVED;
 					gpriv->attached_reader = reader;
+					/* Start a new event-counter baseline on reattachment. */
+					((struct pcsc_private_data *)reader->drv_data)->reader_state.szReader = NULL;
 					refresh_attributes(reader);
 				}
 				break;
@@ -1584,6 +1596,7 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 					(reader_buf + reader_buf_size) - next_reader_name);
 			reader_buf_size -= (next_reader_name - reader_name);
 		} else {
+			reader->flags |= SC_READER_REMOVAL_CONFIRMED;
 			if (!(reader->flags & SC_READER_REMOVED)) {
 				/* existing reader not found */
 				reader->flags |= SC_READER_REMOVED;

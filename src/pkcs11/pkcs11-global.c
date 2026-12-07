@@ -651,8 +651,14 @@ CK_RV C_GetSlotInfo(CK_SLOT_ID slotID, CK_SLOT_INFO_PTR pInfo)
 				rv = card_detect(slot->reader);
 				sc_log(context, "C_GetSlotInfo() card detect rv 0x%lX", rv);
 
-				if (rv == CKR_TOKEN_NOT_RECOGNIZED || rv == CKR_OK)
-					slot->slot_info.flags |= CKF_TOKEN_PRESENT;
+				if (rv == CKR_TOKEN_NOT_RECOGNIZED || rv == CKR_OK) {
+					/* Configured PACE consumes the logical bootstrap CAN token.
+					 * Physical card presence must not resurrect this hidden token. */
+					if (slot->edo2_bootstrap_hidden)
+						slot->slot_info.flags &= ~CKF_TOKEN_PRESENT;
+					else
+						slot->slot_info.flags |= CKF_TOKEN_PRESENT;
+				}
 
 				/* Don't ask again within the next second */
 				slot->slot_state_expires = now + 1000;
@@ -691,7 +697,11 @@ CK_RV C_GetMechanismList(CK_SLOT_ID slotID,
 	if (rv != CKR_OK)
 		return rv;
 
-	rv = slot_get_token(slotID, &slot);
+	rv = slot_get_slot(slotID, &slot);
+	if (rv == CKR_OK && slot->edo2_bootstrap_hidden)
+		rv = CKR_TOKEN_NOT_PRESENT;
+	else if (rv == CKR_OK)
+		rv = slot_get_token(slotID, &slot);
 	if (rv == CKR_OK)
 		rv = sc_pkcs11_get_mechanism_list(slot->p11card, pMechanismList, pulCount);
 
@@ -713,7 +723,11 @@ CK_RV C_GetMechanismInfo(CK_SLOT_ID slotID,
 	if (rv != CKR_OK)
 		return rv;
 
-	rv = slot_get_token(slotID, &slot);
+	rv = slot_get_slot(slotID, &slot);
+	if (rv == CKR_OK && slot->edo2_bootstrap_hidden)
+		rv = CKR_TOKEN_NOT_PRESENT;
+	else if (rv == CKR_OK)
+		rv = slot_get_token(slotID, &slot);
 	if (rv == CKR_OK)
 		rv = sc_pkcs11_get_mechanism_info(slot->p11card, type, pInfo);
 

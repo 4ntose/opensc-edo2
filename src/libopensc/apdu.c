@@ -552,6 +552,9 @@ sc_transmit(sc_card_t *card, sc_apdu_t *apdu)
 int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 {
 	int r = SC_SUCCESS;
+#ifdef ENABLE_SM
+	int edo2_requires_sm;
+#endif
 
 	if (card == NULL || apdu == NULL)
 		return SC_ERROR_INVALID_ARGUMENTS;
@@ -566,11 +569,28 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 	if (r != SC_SUCCESS)
 		return SC_ERROR_INVALID_ARGUMENTS;
 
+#ifdef ENABLE_SM
+	edo2_requires_sm = card->type == SC_CARD_TYPE_EDO2 &&
+			(card->sm_ctx.sm_flags & SC_SM_FLAGS_REQUIRED);
+#endif
 	r = sc_lock(card);	/* acquire card lock*/
 	if (r != SC_SUCCESS) {
 		sc_log(card->ctx, "unable to acquire lock");
 		return r;
 	}
+
+#ifdef ENABLE_SM
+	/* The reader lock may recover from a reset and clear the SM state.
+	 * An APDU prepared for the previous channel must not go out in clear. */
+	if (edo2_requires_sm && (card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
+			(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
+				 SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
+			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))) {
+		if (sc_unlock(card) != SC_SUCCESS)
+			sc_log(card->ctx, "sc_unlock failed");
+		return SC_ERROR_CARD_RESET_REQUIRED;
+	}
+#endif
 
 #if ENABLE_SM
 	if (card->sm_ctx.sm_mode == SM_MODE_TRANSMIT

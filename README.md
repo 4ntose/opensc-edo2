@@ -2,9 +2,11 @@
 
 [Polska wersja dokumentacji](README.pl.md)
 
+[Development roadmap](ROADMAP.md)
+
 Experimental support for the Polish electronic identity card (e-Dowód 2.1) on Linux, based on [OpenSC 0.27.1](https://github.com/OpenSC/OpenSC/tree/0.27.1).
 
-**Status:** development preview, targeting v0.1.0. This is an independent project, not an official release of OpenSC or the Polish government.
+**Status:** v0.2.0 qualification complete. This is an independent fork of OpenSC.
 
 ## Features
 
@@ -15,7 +17,7 @@ Experimental support for the Polish electronic identity card (e-Dowód 2.1) on L
 - Optional automatic PACE with a configured CAN and exact reader name.
 - Session lifecycle tracking and safeguards against automatic retries of sensitive authentication commands.
 
-The development implementation has been tested with a Polish e-Dowód and a REINER SCT cyberJack RFID basis reader, including Firefox client authentication. The clean publication tree has passed compilation and 34 automated tests on Debian 13. `make distcheck` also completed successfully, with one upstream thread test skipped. Hardware validation of this publication tree on a separate notebook is pending.
+The Debian packages were qualified with Firefox PIN1 and pyHanko 0.38.2 PIN2 PAdES via the system PKCS#11 module. See the [user guide](README.edo2.md) and [v0.2.0 release notes](RELEASE-NOTES-0.2.0.md).
 
 ## Build on Debian 13
 
@@ -82,7 +84,7 @@ In the test profile, open Settings → Privacy & Security → Certificates → S
 ## Limitations and safety
 
 - Experimental software; not recommended for production or critical authentication workflows.
-- PIN1 and identity authentication are the current focus. PIN2, personal signature workflows and qualified signatures are not claimed as supported.
+- PIN1 is for identity authentication. PIN2 personal signatures are qualified through PKCS#11 and pyHanko. LibreOffice ODT signature verification and Okular PDF signature finalization remain unqualified. Qualified electronic signatures are outside the scope.
 - Compatibility with all card generations, readers, distributions and applications has not been established.
 - A full cryptographic/security audit and regression testing of other OpenSC card drivers remain pending.
 - Some diagnostic paths temporarily raise logging levels; optional PKCS#11 diagnostics write to standard output. Improvements are planned.

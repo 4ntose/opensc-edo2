@@ -1,15 +1,6 @@
 /*
- * SPDX-License-Identifier: LGPL-2.1-or-later
- *
- * Experimental driver for Polish e-Dowod 2.1.
- *
- * Copyright (C) 2026 Marcin Antos
- *
- * Based on the OpenSC ISO7816 and eDO drivers:
- * ISO7816: Copyright (C) 2001, 2002 Juha Yrjölä
- * eDO: Copyright (C) 2020 Piotr Majkrzak
- *
- * This file is part of OpenSC.
+ * Experimental driver for Polish e-Dowod 2.1
+ * Based on the OpenSC ISO7816 and eDO drivers.
  */
 
 #ifdef HAVE_CONFIG_H
@@ -22,6 +13,14 @@
 #include "libopensc/asn1.h"
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include <errno.h>
+#include <limits.h>
+#ifndef _WIN32
+#include <sys/socket.h>
+#endif
 
 #if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
 #include "libopensc/pace.h"
@@ -30,19 +29,61 @@
 #include "reader-tr03119.h"
 #include "sm/sm-eac.h"
 
+/* Only fixed formats and redacted fields from the event sites enter this
+ * channel. Each datagram carries one complete record. */
+static void sc_edo2_cache_diag_emit(const char *event, const char *format, ...)
+{
+#if defined(MSG_DONTWAIT) && defined(MSG_NOSIGNAL)
+	const char *value = getenv("OPENSC_EDO2_CACHE_DIAG_FD");
+	char detail[160], record[256], *end;
+	int saved_errno, length;
+	long fd;
+	va_list args;
+
+	if (!value || *value < '0' || *value > '9')
+		return;
+	saved_errno = errno;
+	errno = 0;
+	fd = strtol(value, &end, 10);
+	if (!errno && !*end && fd >= 0 && fd <= INT_MAX) {
+		va_start(args, format);
+		length = vsnprintf(detail, sizeof(detail), format, args);
+		va_end(args);
+		if (length >= 0 && (size_t)length < sizeof(detail)) {
+			length = snprintf(record, sizeof(record),
+					"eDO2 cache event=%s %s\n", event, detail);
+			if (length > 0 && (size_t)length < sizeof(record))
+				(void)send((int)fd, record, (size_t)length,
+						MSG_DONTWAIT | MSG_NOSIGNAL);
+		}
+	}
+	errno = saved_errno;
+#else
+	(void)event;
+	(void)format;
+#endif
+}
+
 struct edo2_drv_data {
 	uint64_t pace_generation;
+	sc_reader_t *pace_reader;
 	uint64_t pin1_authenticated_generation;
+	uint64_t pin2_authenticated_generation;
 	uint64_t selected_app_generation;
 	sc_reader_t *selected_app_reader;
 	u8 selected_app_aid[SC_MAX_AID_SIZE];
 	size_t selected_app_aid_len;
 	int pin1_reference;
+	int pin2_reference;
+	int identity_key_reference;
+	int personal_key_reference;
 	int pin1_tries_left;
+	int pin2_tries_left;
 	uint64_t pending_sign_pace_generation;
 	sc_reader_t *pending_sign_reader;
 	u8 pending_sign_key_reference;
 	unsigned long pending_sign_algorithm_flags;
+	int pending_sign_pin2;
 	int pending_sign_valid;
 	int pace_established;
 	int pace_state_unknown;
@@ -53,6 +94,7 @@ struct edo2_drv_data {
 	int auto_pace_error;
 	u8 last_select_sw1;
 	u8 last_select_sw2;
+	int last_select_status_valid;
 };
 
 static void edo2_clear_pending_sign(struct edo2_drv_data *drv_data)
@@ -63,13 +105,27 @@ static void edo2_clear_pending_sign(struct edo2_drv_data *drv_data)
 	drv_data->pending_sign_reader = NULL;
 	drv_data->pending_sign_key_reference = 0;
 	drv_data->pending_sign_algorithm_flags = 0;
+	drv_data->pending_sign_pin2 = 0;
 	drv_data->pending_sign_valid = 0;
 }
 
-static void edo2_invalidate_selected_app(struct edo2_drv_data *drv_data)
+static void edo2_invalidate_selected_app(struct edo2_drv_data *drv_data,
+		struct sc_context *ctx, const char *caller, const char *reason)
 {
+	int valid_before;
+
 	if (!drv_data)
 		return;
+	valid_before = drv_data->selected_app_generation != 0 &&
+			drv_data->selected_app_reader != NULL &&
+			drv_data->selected_app_aid_len != 0;
+	sc_log(ctx,
+		"eDO2 SELECT cache: INVALIDATE valid_before=%d caller=%s reason=%s",
+		valid_before, caller ? caller : "unknown",
+		reason ? reason : "unspecified");
+	sc_edo2_cache_diag_emit("INVALIDATE", "valid_before=%d caller=%s reason=%s",
+			valid_before, caller ? caller : "unknown",
+			reason ? reason : "unspecified");
 	edo2_clear_pending_sign(drv_data);
 	sc_mem_clear(drv_data->selected_app_aid,
 		sizeof(drv_data->selected_app_aid));
@@ -78,10 +134,23 @@ static void edo2_invalidate_selected_app(struct edo2_drv_data *drv_data)
 	drv_data->selected_app_reader = NULL;
 }
 
-static void edo2_save_select_status(sc_card_t *card, const sc_apdu_t *apdu)
+static void edo2_save_select_status(sc_card_t *card, const sc_apdu_t *apdu,
+		int transport_result)
 {
 	struct edo2_drv_data *data = card ? card->drv_data : NULL;
-	if (data && apdu) {
+	if (!data)
+		return;
+	/* A physical SELECT by name (including the current AID), SELECT MF,
+	 * or an uncertain SELECT exchange invalidates both SSCD permissions.
+	 * A cache hit never reaches this transport completion hook. */
+	if (transport_result != SC_SUCCESS || (apdu &&
+			(apdu->p1 == 0x04 || (apdu->p1 == 0x00 && apdu->datalen == 0)))) {
+		data->pin1_authenticated_generation = 0;
+		data->pin2_authenticated_generation = 0;
+	}
+	data->last_select_status_valid = transport_result == SC_SUCCESS &&
+			apdu && apdu->sw1 != 0;
+	if (data->last_select_status_valid) {
 		data->last_select_sw1 = apdu->sw1;
 		data->last_select_sw2 = apdu->sw2;
 	}
@@ -188,10 +257,17 @@ static void edo2_clear_pace_state(sc_card_t *card)
 		sc_edo2_clear_pace_state(&drv_data->pace_established,
 				&drv_data->pace_state_unknown,
 				&drv_data->pace_reader_managed, NULL);
+		drv_data->pace_reader = NULL;
 		drv_data->pin1_authenticated_generation = 0;
+		drv_data->pin2_authenticated_generation = 0;
 		drv_data->pin1_reference = 0;
+		drv_data->pin2_reference = 0;
+		drv_data->identity_key_reference = 0;
+		drv_data->personal_key_reference = 0;
 		drv_data->pin1_tries_left = -1;
-		edo2_invalidate_selected_app(drv_data);
+		drv_data->pin2_tries_left = -1;
+		edo2_invalidate_selected_app(drv_data, card->ctx,
+				"sc_edo2_clear_pace_state", "card-reset-or-state-clear");
 	}
 	sc_edo2_clear_pace_state(NULL, NULL, NULL, &card->sm_ctx.sm_flags);
 }
@@ -206,12 +282,15 @@ int sc_edo2_pace_is_established(struct sc_card *card)
 	if (!card || card->type != SC_CARD_TYPE_EDO2 || !card->drv_data)
 		return 0;
 	drv_data = card->drv_data;
-	if (!drv_data->pace_established || drv_data->pace_state_unknown)
+	if (!drv_data->pace_established || drv_data->pace_state_unknown ||
+			!card->reader || drv_data->pace_reader != card->reader ||
+			(card->sm_ctx.sm_flags & SC_SM_FLAGS_FAILED))
 		return 0;
 	if (drv_data->pace_reader_managed)
 		return 1;
-	return card->sm_ctx.sm_mode == SM_MODE_TRANSMIT
-			&& !(card->sm_ctx.sm_flags & SC_SM_FLAGS_FAILED);
+	return card->sm_ctx.sm_mode == SM_MODE_TRANSMIT &&
+			(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED)) ==
+			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED);
 #else
 	(void)card;
 	return 0;
@@ -224,6 +303,8 @@ int sc_edo2_selected_aid_is_current(struct sc_card *card,
 #if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
 	const struct edo2_drv_data *data;
 	uint64_t generation;
+	int cache_valid, aid_matches, reader_matches, generation_matches;
+	int cache_hit;
 
 	if (!card || card->type != SC_CARD_TYPE_EDO2 || !aid || !aid_len ||
 			aid_len > SC_MAX_AID_SIZE || !sc_edo2_pace_is_established(card))
@@ -238,10 +319,26 @@ int sc_edo2_selected_aid_is_current(struct sc_card *card,
 		return 0;
 	data = card->drv_data;
 	generation = sc_edo2_pace_generation(card);
-	return data && generation && data->selected_app_generation == generation &&
+	cache_valid = data && generation && data->selected_app_generation != 0 &&
+			data->selected_app_aid_len != 0 && data->selected_app_reader != NULL;
+	aid_matches = cache_valid && data->selected_app_aid_len == aid_len &&
+			memcmp(data->selected_app_aid, aid, aid_len) == 0;
+	reader_matches = cache_valid && data->selected_app_reader == card->reader;
+	generation_matches = cache_valid &&
+			data->selected_app_generation == generation;
+	cache_hit = data && generation &&
+			data->selected_app_generation == generation &&
 			data->selected_app_reader == card->reader &&
 			data->selected_app_aid_len == aid_len &&
 			memcmp(data->selected_app_aid, aid, aid_len) == 0;
+	sc_log(card->ctx,
+		"eDO2 SELECT cache: valid=%d aid_match=%d reader_match=%d pace_generation_match=%d result=%s",
+		cache_valid, aid_matches, reader_matches, generation_matches,
+		cache_hit ? "HIT" : "MISS");
+	sc_edo2_cache_diag_emit(cache_hit ? "HIT" : "MISS",
+			"valid=%d aid_match=%d reader_match=%d pace_generation_match=%d",
+			cache_valid, aid_matches, reader_matches, generation_matches);
+	return cache_hit;
 #else
 	(void)card;
 	(void)aid;
@@ -270,7 +367,19 @@ int sc_edo2_select_sdo_application_if_needed(struct sc_card *card,
 	if (sc_edo2_selected_aid_is_current(card, path->aid.value,
 			path->aid.len))
 		return SC_SUCCESS;
-	return sc_select_file(card, path, NULL);
+	sc_log(card->ctx, "eDO2 SELECT transport: BEGIN caller=sc_edo2_select_sdo_application_if_needed");
+	{
+		data->last_select_status_valid = 0;
+		int r = sc_select_file(card, path, NULL);
+		if (data->last_select_status_valid)
+			sc_log(card->ctx,
+				"eDO2 SELECT transport: END result=%d sw=%02X%02X",
+				r, data->last_select_sw1, data->last_select_sw2);
+		else
+			sc_log(card->ctx,
+				"eDO2 SELECT transport: END result=%d sw=unavailable", r);
+		return r;
+	}
 }
 
 uint64_t sc_edo2_pace_generation(struct sc_card *card)
@@ -303,7 +412,8 @@ int sc_edo2_set_pin1_reference(struct sc_card *card, unsigned int reference)
 			SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
 			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))
 		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
-	if (data->pin1_reference && data->pin1_reference != (int)reference)
+	if ((data->pin1_reference && data->pin1_reference != (int)reference) ||
+		(data->pin2_reference && data->pin2_reference == (int)reference))
 		return SC_ERROR_INVALID_DATA;
 	data->pin1_reference = (int)reference;
 	data->pin1_tries_left = -1;
@@ -313,6 +423,81 @@ int sc_edo2_set_pin1_reference(struct sc_card *card, unsigned int reference)
 	(void)reference;
 	return SC_ERROR_NOT_SUPPORTED;
 #endif
+}
+
+int sc_edo2_set_pin2_reference(struct sc_card *card, unsigned int reference)
+{
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	struct edo2_drv_data *data;
+
+	if (!card || card->type != SC_CARD_TYPE_EDO2 || reference == 0 ||
+		reference > 0xff || reference == PACE_PIN_ID_CAN ||
+		!sc_edo2_pace_is_established(card))
+		return SC_ERROR_INVALID_ARGUMENTS;
+	data = card->drv_data;
+	if (!data || data->pace_reader_managed ||
+		card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
+		(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
+			SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
+			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))
+		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+	if ((data->pin2_reference && data->pin2_reference != (int)reference) ||
+		(data->pin1_reference && data->pin1_reference == (int)reference))
+		return SC_ERROR_INVALID_DATA;
+	data->pin2_reference = (int)reference;
+	data->pin2_tries_left = -1;
+	return SC_SUCCESS;
+#else
+	(void)card;
+	(void)reference;
+	return SC_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+static int edo2_set_signing_key_reference(struct sc_card *card,
+		unsigned int reference, int personal)
+{
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	struct edo2_drv_data *data;
+	int *target, *other;
+
+	if (!card || card->type != SC_CARD_TYPE_EDO2 || reference == 0 ||
+		reference > 0x7f || !sc_edo2_pace_is_established(card))
+		return SC_ERROR_INVALID_ARGUMENTS;
+	data = card->drv_data;
+	if (!data || data->pace_reader_managed ||
+		card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
+		(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
+			SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
+		(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))
+		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+	target = personal ? &data->personal_key_reference :
+		&data->identity_key_reference;
+	other = personal ? &data->identity_key_reference :
+		&data->personal_key_reference;
+	if ((*target && *target != (int)reference) ||
+		(*other && *other == (int)reference))
+		return SC_ERROR_INVALID_DATA;
+	*target = (int)reference;
+	return SC_SUCCESS;
+#else
+	(void)card;
+	(void)reference;
+	(void)personal;
+	return SC_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+int sc_edo2_set_identity_key_reference(struct sc_card *card,
+		unsigned int reference)
+{
+	return edo2_set_signing_key_reference(card, reference, 0);
+}
+
+int sc_edo2_set_personal_key_reference(struct sc_card *card,
+		unsigned int reference)
+{
+	return edo2_set_signing_key_reference(card, reference, 1);
 }
 
 int sc_edo2_pin1_is_authenticated(struct sc_card *card)
@@ -345,6 +530,36 @@ void sc_edo2_clear_pin1_authentication(struct sc_card *card)
 #endif
 }
 
+int sc_edo2_pin2_is_authenticated(struct sc_card *card)
+{
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	const struct edo2_drv_data *data;
+	uint64_t generation = sc_edo2_pace_generation(card);
+
+	if (!generation || !card || !card->drv_data)
+		return 0;
+	data = card->drv_data;
+	return data->pin2_authenticated_generation == generation;
+#else
+	(void)card;
+	return 0;
+#endif
+}
+
+void sc_edo2_clear_pin2_authentication(struct sc_card *card)
+{
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	struct edo2_drv_data *data;
+	if (!card || card->type != SC_CARD_TYPE_EDO2 || !card->drv_data)
+		return;
+	data = card->drv_data;
+	data->pin2_authenticated_generation = 0;
+	data->pin2_tries_left = -1;
+#else
+	(void)card;
+#endif
+}
+
 void sc_edo2_end_pace(struct sc_card *card)
 {
 #if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
@@ -355,10 +570,18 @@ void sc_edo2_end_pace(struct sc_card *card)
 	data = card->drv_data;
 	if (!data->pace_established)
 		return;
-	edo2_invalidate_selected_app(data);
+	edo2_invalidate_selected_app(data, card->ctx, "sc_edo2_end_pace",
+			"pace-ended");
 	data->pace_established = 0;
+	data->pace_reader = NULL;
 	data->pace_state_unknown = 1;
 	data->pace_reader_managed = 0;
+	data->pin1_authenticated_generation = 0;
+	data->pin2_authenticated_generation = 0;
+	data->pin1_reference = 0;
+	data->pin2_reference = 0;
+	data->identity_key_reference = 0;
+	data->personal_key_reference = 0;
 	card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAIL_CLOSED |
 		SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAILED;
 	/* Clear local keys. Only a card reset can establish a fresh context. */
@@ -601,8 +824,9 @@ static void edo2_card_reset(sc_card_t *card)
 			sc_strerror(r));
 }
 
-static int edo2_verify_pin1(struct sc_card *card, struct sc_pin_cmd_data *data,
-		int *tries_left, struct edo2_drv_data *drv_data)
+static int edo2_verify_pin(struct sc_card *card, struct sc_pin_cmd_data *data,
+		int *tries_left, struct edo2_drv_data *drv_data, int reference,
+		uint64_t *authenticated_generation, int *pin_tries_left, int pin2)
 {
 	struct sc_apdu apdu;
 	u8 encoded[SC_MAX_APDU_BUFFER_SIZE];
@@ -610,12 +834,20 @@ static int edo2_verify_pin1(struct sc_card *card, struct sc_pin_cmd_data *data,
 
 	if (tries_left)
 		*tries_left = -1;
-	if (!drv_data || !data || data->cmd != SC_PIN_CMD_VERIFY ||
-		data->pin_type != SC_AC_CHV || !drv_data->pin1_reference ||
-		data->pin_reference != drv_data->pin1_reference ||
+	if (!drv_data || !data || !authenticated_generation || !pin_tries_left ||
+		data->cmd != SC_PIN_CMD_VERIFY || data->pin_type != SC_AC_CHV ||
+		!reference || data->pin_reference != reference ||
 		(data->flags & SC_PIN_CMD_USE_PINPAD) || !data->pin1.data ||
 		data->pin1.len == 0)
 		return SC_ERROR_NOT_SUPPORTED;
+	/* PIN2 metadata observed on eDO2 declares a six-digit ASCII PIN stored
+	 * in an eight-byte padded field. Refuse any different shape before sending
+	 * VERIFY: no format is inferred from the reference alone. */
+	if (pin2 && (data->pin1.encoding != SC_PIN_ENCODING_ASCII ||
+		data->pin1.min_length != 6 || data->pin1.max_length != 6 ||
+		data->pin1.pad_length != 8 || data->pin1.pad_char != 0x00 ||
+		!(data->flags & SC_PIN_CMD_NEED_PADDING) || data->pin1.len != 6))
+		return SC_ERROR_INVALID_DATA;
 	if (!sc_edo2_pace_is_established(card) || drv_data->pace_reader_managed ||
 		card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
 		(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
@@ -625,8 +857,8 @@ static int edo2_verify_pin1(struct sc_card *card, struct sc_pin_cmd_data *data,
 
 	memset(&apdu, 0, sizeof(apdu));
 	memset(encoded, 0, sizeof(encoded));
-	drv_data->pin1_authenticated_generation = 0;
-	drv_data->pin1_tries_left = -1;
+	*authenticated_generation = 0;
+	*pin_tries_left = -1;
 	data->pin1.logged_in = SC_PIN_STATE_LOGGED_OUT;
 	r = iso7816_build_pin_apdu(card, &apdu, data, encoded, sizeof(encoded));
 	if (r < 0)
@@ -641,14 +873,14 @@ static int edo2_verify_pin1(struct sc_card *card, struct sc_pin_cmd_data *data,
 		r = sc_check_sw(card, apdu.sw1, apdu.sw2);
 
 	if (apdu.sw1 == 0x63 && (apdu.sw2 & 0xc0) == 0xc0)
-		drv_data->pin1_tries_left = apdu.sw2 & 0x0f;
+		*pin_tries_left = apdu.sw2 & 0x0f;
 	else if (r == SC_ERROR_AUTH_METHOD_BLOCKED)
-		drv_data->pin1_tries_left = 0;
+		*pin_tries_left = 0;
 	if (tries_left)
-		*tries_left = drv_data->pin1_tries_left;
-	data->pin1.tries_left = drv_data->pin1_tries_left;
+		*tries_left = *pin_tries_left;
+	data->pin1.tries_left = *pin_tries_left;
 	if (r == SC_SUCCESS) {
-		drv_data->pin1_authenticated_generation = drv_data->pace_generation;
+		*authenticated_generation = drv_data->pace_generation;
 		data->pin1.logged_in = SC_PIN_STATE_LOGGED_IN;
 	} else if (card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
 			(card->sm_ctx.sm_flags & SC_SM_FLAGS_FAILED)) {
@@ -662,10 +894,29 @@ out:
 	return r;
 }
 
-/* eDO2.1 uses the same ISO 7816 ECDSA command shape as the first-generation
- * eDO driver. The command profile is still subject to the dedicated hardware
- * signing test; keep every operation behind PIN1 and required fail-closed SM. */
+static int edo2_verify_pin1(struct sc_card *card, struct sc_pin_cmd_data *data,
+		int *tries_left, struct edo2_drv_data *drv_data)
+{
+	return edo2_verify_pin(card, data, tries_left, drv_data,
+		drv_data ? drv_data->pin1_reference : 0,
+		drv_data ? &drv_data->pin1_authenticated_generation : NULL,
+		drv_data ? &drv_data->pin1_tries_left : NULL, 0);
+}
+
+static int edo2_verify_pin2(struct sc_card *card, struct sc_pin_cmd_data *data,
+		int *tries_left, struct edo2_drv_data *drv_data)
+{
+	return edo2_verify_pin(card, data, tries_left, drv_data,
+		drv_data ? drv_data->pin2_reference : 0,
+		drv_data ? &drv_data->pin2_authenticated_generation : NULL,
+		drv_data ? &drv_data->pin2_tries_left : NULL, 1);
+}
+
+/* eDO2.1 uses a role-bound ECDSA command path. Keep identity and personal
+ * keys tied to their respective PIN authorization and required fail-closed SM.
+ * PIN2 signing is covered offline here; its separate hardware test is pending. */
 static int edo2_crypto_channel_ready(struct sc_card *card,
+		unsigned int key_reference, int *sign_role,
 		struct edo2_drv_data **drv_data_out)
 {
 	struct edo2_drv_data *drv_data;
@@ -679,8 +930,17 @@ static int edo2_crypto_channel_ready(struct sc_card *card,
 				SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
 			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))
 		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
-	if (drv_data->pin1_authenticated_generation != drv_data->pace_generation)
-		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+	{
+		int role = sc_edo2_sign_role_for_key(key_reference,
+			(unsigned int)drv_data->identity_key_reference,
+			(unsigned int)drv_data->personal_key_reference,
+			drv_data->pin1_authenticated_generation == drv_data->pace_generation,
+			drv_data->pin2_authenticated_generation == drv_data->pace_generation);
+		if (role == SC_EDO2_SIGN_ROLE_NONE)
+			return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+		if (sign_role)
+			*sign_role = role;
+	}
 	if (drv_data_out)
 		*drv_data_out = drv_data;
 	return SC_SUCCESS;
@@ -691,6 +951,7 @@ static int edo2_set_security_env(struct sc_card *card,
 {
 	struct edo2_drv_data *drv_data;
 	int file_ref_present;
+	int sign_role = SC_EDO2_SIGN_ROLE_NONE;
 	int r;
 
 	(void)se_num;
@@ -715,10 +976,10 @@ static int edo2_set_security_env(struct sc_card *card,
 		(!file_ref_present && env->file_ref.len != 0))
 		return SC_ERROR_NOT_SUPPORTED;
 	EDO2_SAFE_DIAG(card, "eDO2 SIGN stage=security-environment validation result=0");
-	r = edo2_crypto_channel_ready(card, NULL);
+	r = edo2_crypto_channel_ready(card, env->key_ref[0], &sign_role, NULL);
 	EDO2_SAFE_DIAG(card, "eDO2 SIGN stage=channel-guard result=%d", r);
 	LOG_TEST_RET(card->ctx, r,
-			"eDO2 signing requires PIN1 and fail-closed Secure Messaging");
+			"eDO2 signing requires role-matched PIN authorization and fail-closed Secure Messaging");
 
 	if (file_ref_present) {
 		EDO2_SAFE_DIAG(card, "eDO2 SIGN stage=select-key-file begin");
@@ -735,6 +996,7 @@ static int edo2_set_security_env(struct sc_card *card,
 	 * then, retaining only the selected PrKDF reference and algorithm profile. */
 	drv_data->pending_sign_key_reference = env->key_ref[0];
 	drv_data->pending_sign_algorithm_flags = env->algorithm_flags;
+	drv_data->pending_sign_pin2 = sign_role == SC_EDO2_SIGN_ROLE_PIN2;
 	drv_data->pending_sign_pace_generation = drv_data->pace_generation;
 	drv_data->pending_sign_reader = card->reader;
 	drv_data->pending_sign_valid = 1;
@@ -810,6 +1072,7 @@ static int edo2_compute_signature(struct sc_card *card, const u8 *data,
 	u8 algorithm_reference = 0;
 	u8 key_reference = 0;
 	unsigned long algorithm_flags = 0;
+	int sign_role = SC_EDO2_SIGN_ROLE_NONE;
 	int r;
 
 	if (!data || !datalen || datalen > 48 || !out || outlen != 96) {
@@ -825,7 +1088,11 @@ static int edo2_compute_signature(struct sc_card *card, const u8 *data,
 		"eDO2 SIGN stage=input-validation result=0 input_len=%lu output_len=%lu",
 		(unsigned long)datalen, (unsigned long)outlen);
 	memset(out, 0, outlen);
-	r = edo2_crypto_channel_ready(card, &drv_data);
+	r = edo2_crypto_channel_ready(card,
+		card && card->drv_data ?
+			((struct edo2_drv_data *)card->drv_data)->pending_sign_key_reference : 0,
+		&sign_role,
+		&drv_data);
 	EDO2_SAFE_DIAG(card, "eDO2 SIGN stage=channel-guard result=%d", r);
 	if (r != SC_SUCCESS) {
 		if (card && card->type == SC_CARD_TYPE_EDO2 && card->drv_data)
@@ -834,7 +1101,9 @@ static int edo2_compute_signature(struct sc_card *card, const u8 *data,
 	}
 	if (!drv_data->pending_sign_valid ||
 		drv_data->pending_sign_pace_generation != drv_data->pace_generation ||
-		drv_data->pending_sign_reader != card->reader) {
+		drv_data->pending_sign_reader != card->reader ||
+		drv_data->pending_sign_pin2 !=
+			(sign_role == SC_EDO2_SIGN_ROLE_PIN2)) {
 		edo2_clear_pending_sign(drv_data);
 		return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
 	}
@@ -995,8 +1264,15 @@ static int edo2_pin_cmd(struct sc_card *card,
 		return SC_ERROR_NOT_SUPPORTED;
 
 	drv_data = card->drv_data;
-	if (data->pin_reference != PACE_PIN_ID_CAN)
+	if (data->pin_reference == PACE_PIN_ID_CAN)
+		goto can_login;
+	if (drv_data && data->pin_reference == drv_data->pin1_reference)
 		return edo2_verify_pin1(card, data, tries_left, drv_data);
+	if (drv_data && data->pin_reference == drv_data->pin2_reference)
+		return edo2_verify_pin2(card, data, tries_left, drv_data);
+	return SC_ERROR_NOT_SUPPORTED;
+
+can_login:
 
 	if (data->flags & SC_PIN_CMD_USE_PINPAD) {
 		if (!card->reader
@@ -1040,16 +1316,9 @@ static int edo2_pin_cmd(struct sc_card *card,
 	}
 
 	if (drv_data->pace_established) {
-		if (!sc_edo2_sm_state_consistent(drv_data->pace_established,
-				drv_data->pace_reader_managed, card->sm_ctx.sm_mode,
-				SM_MODE_TRANSMIT)) {
-			/* Generic SM transport errors can stop SM without notifying the
-			 * driver. Do not report login while software SM has disappeared. */
-			edo2_invalidate_selected_app(drv_data);
-			drv_data->pace_established = 0;
-			drv_data->pace_state_unknown = 1;
-			card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAIL_CLOSED
-					| SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAILED;
+		if (!sc_edo2_pace_is_established(card)) {
+			/* A cached CAN login requires the same reader and live SM policy. */
+			sc_edo2_end_pace(card);
 			EDO2_SAFE_DIAG(card,
 				"PACE rejected: established=%d reader_managed=%d sm_mode=%d",
 				drv_data->pace_established,
@@ -1097,7 +1366,8 @@ static int edo2_pin_cmd(struct sc_card *card,
 		 * consumed a CAN try. Require a reset before another attempt.
 		 */
 		int stop_r;
-		edo2_invalidate_selected_app(drv_data);
+		edo2_invalidate_selected_app(drv_data, card->ctx, "edo2_pin_cmd",
+				"pace-attempt-failed");
 		drv_data->pace_state_unknown = 1;
 		card->sm_ctx.sm_flags |= SC_SM_FLAGS_FAIL_CLOSED
 				| SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAILED;
@@ -1131,7 +1401,9 @@ static int edo2_pin_cmd(struct sc_card *card,
 			drv_data->pace_generation++;
 		/* An application selected before PACE belongs to the old security
 		 * context; only a post-PACE successful SELECT can populate this cache. */
-		edo2_invalidate_selected_app(drv_data);
+		edo2_invalidate_selected_app(drv_data, card->ctx, "edo2_pin_cmd",
+				"new-pace-generation");
+		drv_data->pace_reader = card->reader;
 		drv_data->pace_established = 1;
 		drv_data->pace_reader_managed = reader_pace;
 		if (reader_pace) {
@@ -1219,7 +1491,7 @@ static int edo2_select_df(sc_card_t *card, const u8 path[2],
                           path, 2, buff->val, sizeof buff->val);
 
         r = sc_transmit_apdu(card, &apdu);
-	edo2_save_select_status(card, &apdu);
+	edo2_save_select_status(card, &apdu, r);
 	LOG_TEST_RET(card->ctx, r,
                     "APDU transmit failed");
 
@@ -1239,7 +1511,7 @@ static int edo2_select_mf(sc_card_t *card, struct edo2_buff *buff)
 	sc_format_apdu_ex(&apdu, 0x00, 0xA4, 0x00, 0x00,
 			NULL, 0, buff->val, sizeof buff->val);
 	r = sc_transmit_apdu(card, &apdu);
-	edo2_save_select_status(card, &apdu);
+	edo2_save_select_status(card, &apdu, r);
 	LOG_TEST_RET(card->ctx, r,
 			"APDU transmit failed");
 	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2),
@@ -1260,7 +1532,7 @@ static int edo2_select_file_id(sc_card_t *card, const u8 path[2],
 	sc_format_apdu_ex(&apdu, 0x00, 0xA4, 0x00, 0x00,
 			path, 2, buff->val, sizeof buff->val);
 	r = sc_transmit_apdu(card, &apdu);
-	edo2_save_select_status(card, &apdu);
+	edo2_save_select_status(card, &apdu, r);
 	LOG_TEST_RET(card->ctx, r,
 			"APDU transmit failed");
 	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2),
@@ -1280,7 +1552,7 @@ static int edo2_select_file_id_direct(sc_card_t *card, const u8 path[2],
 	sc_format_apdu_ex(&apdu, 0x00, 0xA4, 0x00, 0x0C,
 			path, 2, NULL, 0);
 	r = sc_transmit_apdu(card, &apdu);
-	edo2_save_select_status(card, &apdu);
+	edo2_save_select_status(card, &apdu, r);
 	LOG_TEST_RET(card->ctx, r,
 			"APDU transmit failed");
 	LOG_TEST_RET(card->ctx, sc_check_sw(card, apdu.sw1, apdu.sw2),
@@ -1294,6 +1566,9 @@ static int edo2_select_name(sc_card_t *card, const u8 *name,
 {
 	struct sc_apdu apdu;
 	int r;
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	int status_available;
+#endif
 	LOG_FUNC_CALLED(card->ctx);
 	/* Match iso7816_select_aid()'s Case 4 APDU and Le=256 while retaining
 	 * response status for redacted automatic-PACE stage diagnostics. */
@@ -1304,10 +1579,23 @@ static int edo2_select_name(sc_card_t *card, const u8 *name,
 	apdu.resp = buff->val;
 	apdu.resplen = sizeof(buff->val);
 	apdu.le = 256;
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	sc_edo2_cache_diag_emit("SELECT-BEGIN", "caller=edo2_select_name");
+#endif
 	r = sc_transmit_apdu(card, &apdu);
-	edo2_save_select_status(card, &apdu);
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	status_available = r == SC_SUCCESS && apdu.sw1 != 0;
+#endif
+	edo2_save_select_status(card, &apdu, r);
 	if (r == SC_SUCCESS)
 		r = sc_check_sw(card, apdu.sw1, apdu.sw2);
+#if defined(ENABLE_SM) && defined(ENABLE_OPENPACE)
+	if (status_available)
+		sc_edo2_cache_diag_emit("SELECT-END", "result=%d sw=%02X%02X",
+				r, (unsigned int)apdu.sw1, (unsigned int)apdu.sw2);
+	else
+		sc_edo2_cache_diag_emit("SELECT-END", "result=%d sw=unavailable", r);
+#endif
 	buff->len = apdu.resplen;
 	LOG_FUNC_RETURN(card->ctx, r);
 }
@@ -1508,7 +1796,8 @@ static int edo2_select_file_tracked(sc_card_t *card,
 		int selects_mf = 0;
 
 		if (r != SC_SUCCESS) {
-			edo2_invalidate_selected_app(data);
+			edo2_invalidate_selected_app(data, card->ctx,
+					"edo2_select_file_tracked", "select-failed");
 			return r;
 		}
 		switch (in_path->type) {
@@ -1538,13 +1827,28 @@ static int edo2_select_file_tracked(sc_card_t *card,
 			break;
 		}
 		if (selects_mf) {
-			edo2_invalidate_selected_app(data);
+			edo2_invalidate_selected_app(data, card->ctx,
+					"edo2_select_file_tracked", "master-file-selected");
 		} else if (aid && aid_len && aid_len <= sizeof(data->selected_app_aid)) {
-			edo2_invalidate_selected_app(data);
+			edo2_invalidate_selected_app(data, card->ctx,
+					"edo2_select_file_tracked", "selected-application-updated");
 			memcpy(data->selected_app_aid, aid, aid_len);
 			data->selected_app_aid_len = aid_len;
 			data->selected_app_reader = card->reader;
 			data->selected_app_generation = sc_edo2_pace_generation(card);
+			sc_edo2_cache_diag_emit("STORE",
+					"aid_len=%lu reader_match=%d pace_generation_match=%d caller=edo2_select_file_tracked",
+					(unsigned long)data->selected_app_aid_len,
+					data->selected_app_reader == card->reader,
+					data->selected_app_generation != 0 &&
+					data->selected_app_generation == sc_edo2_pace_generation(card));
+			sc_log(card->ctx,
+				"eDO2 SELECT cache: STORE aid_len=%lu reader_match=%d pace_generation_match=%d caller=edo2_select_file_tracked",
+				(unsigned long)data->selected_app_aid_len,
+				data->selected_app_reader == card->reader,
+				data->selected_app_generation != 0 &&
+				data->selected_app_generation ==
+					sc_edo2_pace_generation(card));
 		}
 	}
 #else
