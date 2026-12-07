@@ -1,5 +1,14 @@
 # OpenSC eDO2 changelog
 
+## v0.3.0
+
+- Invalidate private handles and operations on role logout and retire stale
+  sessions after confirmed reset, card removal or reader disconnect.
+- Harden session registration and slot-wait finalization.
+- Fail closed on ambiguous PC/SC transaction errors without replaying card
+  operations. Retain the failed automatic PACE latch.
+- Qualify PIN1/PIN2 signing, session recovery and PIN2 PAdES.
+
 ## v0.2.0
 
 - Enable PIN2 verification and personal-signature signing through PKCS#11.

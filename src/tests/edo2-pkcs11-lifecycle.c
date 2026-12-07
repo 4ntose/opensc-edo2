@@ -33,6 +33,25 @@ static bool locked;
 static bool enforce_pin_slot_lengths;
 static int card_status = SC_READER_CARD_PRESENT;
 
+static bool fail_session_append;
+static bool fail_session_allocation;
+
+int __real_list_append(list_t *, const void *);
+int __wrap_list_append(list_t *list, const void *value)
+{
+	if (list == &sessions && fail_session_append)
+		return -1;
+	return __real_list_append(list, value);
+}
+
+void *__real_calloc(size_t count, size_t size);
+void *__wrap_calloc(size_t count, size_t size)
+{
+	if (fail_session_allocation && count == 1 && size == sizeof(struct sc_pkcs11_session))
+		return NULL;
+	return __real_calloc(count, size);
+}
+
 uint64_t __wrap_sc_edo2_pace_generation(struct sc_card *card)
 {
 	assert(card == slot.p11card->card);
@@ -397,6 +416,21 @@ int main(int argc, char **argv)
 	assert(list_init(&pin2_slot.objects) == 0);
 	assert(list_attributes_seeker(&pin2_slot.objects, object_seeker) == 0);
 	assert(list_init(&pin2_slot.logins) == 0);
+	{
+		CK_SESSION_HANDLE untouched = 777;
+
+		assert(C_OpenSession(slot.id, CKF_SERIAL_SESSION, NULL, NULL, NULL)
+				== CKR_ARGUMENTS_BAD);
+		fail_session_allocation = true;
+		assert(C_OpenSession(slot.id, CKF_SERIAL_SESSION, NULL, NULL, &untouched)
+				== CKR_HOST_MEMORY);
+		fail_session_allocation = false;
+		fail_session_append = true;
+		assert(C_OpenSession(slot.id, CKF_SERIAL_SESSION, NULL, NULL, &untouched)
+				== CKR_HOST_MEMORY);
+		fail_session_append = false;
+		assert(!list_size(&sessions) && slot.nsessions == 0 && untouched == 777);
+	}
 	pin2_key.ops = &pin2_key_ops;
 	assert(list_append(&pin2_slot.objects, &pin2_key) > 0);
 	for (i = 0; i < sizeof(objects) / sizeof(objects[0]); i++) {
@@ -710,6 +744,26 @@ int main(int argc, char **argv)
 		assert(C_CloseSession(pin2_scan) == CKR_OK);
 		enforce_pin_slot_lengths = false;
 	}
+	/* CloseAllSessions is per token. On the mock card, closing PIN2
+	 * must not itself close another token's sessions or end PACE. */
+	{
+		CK_SESSION_HANDLE a, b, other;
+		CK_SESSION_INFO info;
+
+		generation = 24;
+		requires_reset = false;
+		assert(C_OpenSession(pin2_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &a) == CKR_OK);
+		assert(C_OpenSession(pin2_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &b) == CKR_OK);
+		assert(C_OpenSession(pin1_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &other) == CKR_OK);
+		assert(C_Login(a, CKU_USER, (CK_CHAR_PTR)"xxxxxx", 6) == CKR_OK);
+		expect_state(b, CKS_RO_USER_FUNCTIONS);
+		assert(C_CloseAllSessions(pin2_slot.id) == CKR_OK);
+		assert(pin2_slot.nsessions == 0 && !pin2_authenticated && !requires_reset);
+		assert(C_GetSessionInfo(a, &info) == CKR_SESSION_HANDLE_INVALID);
+		assert(C_GetSessionInfo(b, &info) == CKR_SESSION_HANDLE_INVALID);
+		expect_state(other, CKS_RO_PUBLIC_SESSION);
+		assert(C_CloseSession(other) == CKR_OK);
+	}
 	/* Detection through a PIN token retires every handle for the old
 	 * physical generation, including adjacent sessions of the same slot. */
 	{
@@ -751,6 +805,22 @@ int main(int argc, char **argv)
 		card_status |= SC_READER_CARD_GENERATION_CHANGED;
 		assert(C_GetSessionInfo(fresh, &info) == CKR_SESSION_HANDLE_INVALID);
 		assert(confirmed_absences == 1);
+	}
+	/* Reset/PCSC loss already observed by another call must also
+	 * retire sessions on a non-enumeration API, like C_FindObjects. */
+	{
+		struct sc_reader reader = { 0 };
+		CK_SESSION_HANDLE old, sibling;
+		CK_SESSION_INFO info;
+
+		pin1_slot.reader = pin2_slot.reader = &reader;
+		assert(C_OpenSession(pin1_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &old) == CKR_OK);
+		assert(C_OpenSession(pin2_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &sibling) == CKR_OK);
+		reader.flags = SC_READER_TRANSPORT_LOST;
+		assert(C_FindObjectsInit(old, NULL, 0) == CKR_SESSION_HANDLE_INVALID);
+		assert(C_GetSessionInfo(sibling, &info) == CKR_SESSION_HANDLE_INVALID);
+		assert(reader.flags == SC_READER_TRANSPORT_LOST);
+		pin1_slot.reader = pin2_slot.reader = NULL;
 	}
 	/* D/F/G local-denial contract. The driver-facing SELECT tests cover
 	 * actual mock transport. Here inject its authorization result and

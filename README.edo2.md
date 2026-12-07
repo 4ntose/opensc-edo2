@@ -1,4 +1,4 @@
-# OpenSC eDO2 v0.2.0 on Debian 13
+# OpenSC eDO2 v0.3.0 on Debian 13
 
 This release supports the Polish e-Dowód 2.1 personal-signature key through
 PKCS#11. The tested PDF workflow uses pyHanko with ECDSA P-384 and SHA-384.
@@ -31,9 +31,10 @@ checks.
 
 ## Compatibility
 
-- Firefox PIN1 authentication and pyHanko 0.38.2 PIN2 signing passed
-  with the installed Debian packages. The PDF signature and coverage were
-  confirmed independently; the isolated store did not recognize the issuer.
+- The isolated v0.3.0 candidate passed PIN2 signing in pyHanko. Independent
+  verification confirmed the PDF signature and coverage. Certificate trust
+  and revocation were outside the check. Firefox PIN1 with the installed
+  packages was previously qualified in v0.2.0.
 - LibreOffice multi-token enumeration can discard an already collected
   certificate if login to another token fails. A full PIN2 PDF export
   has not been qualified. Both certificates appeared in the final test,
@@ -41,3 +42,5 @@ checks.
 - Okular PIN2 signing with both tokens in use is not qualified. The card
   can invalidate earlier authorization after reselection of the application.
 - PIN changes and PUK are outside this release's qualification.
+
+See the [v0.3.0 release notes](RELEASE-NOTES-0.3.0.md) for session, PC/SC and concurrent PACE limitations.

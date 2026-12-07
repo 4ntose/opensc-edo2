@@ -65,7 +65,7 @@ edo2_pkcs11_slots_SOURCES = edo2-pkcs11-slots.c \
 	$(top_srcdir)/src/pkcs11/debug.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-display.c
 edo2_pkcs11_slots_CFLAGS = $(AM_CFLAGS) $(OPENPACE_CFLAGS) \
-	$(OPTIONAL_OPENSSL_CFLAGS) -DOPENSC_EDO2_PKCS11_TEST \
+	$(OPTIONAL_OPENSSL_CFLAGS) $(OPENSC_PKCS11_PTHREAD_CFLAGS) -DOPENSC_EDO2_PKCS11_TEST \
 	-ffunction-sections -fdata-sections
 edo2_pkcs11_slots_LDFLAGS = -Wl,--gc-sections \
 	-Wl,--wrap=sc_edo2_set_pin1_reference \
@@ -80,7 +80,11 @@ edo2_pkcs11_slots_LDFLAGS = -Wl,--gc-sections \
 	-Wl,--wrap=sc_edo2_pace_generation \
 	-Wl,--wrap=sc_detect_card_presence \
 	-Wl,--wrap=sc_connect_card \
-	-Wl,--wrap=card_detect
+	-Wl,--wrap=card_detect -Wl,--wrap=sc_lock -Wl,--wrap=sc_unlock \
+	-Wl,--wrap=sc_edo2_pace_is_established -Wl,--wrap=sc_pkcs15_verify_pin \
+	-Wl,--wrap=sc_notify_init -Wl,--wrap=sc_notify_close \
+	-Wl,--wrap=sc_edo2_auto_pace_from_config_after_app \
+	-Wl,--wrap=sc_pkcs15_search_objects -Wl,--wrap=sc_edo2_end_pace
 edo2_pkcs11_slots_LDADD = $(top_builddir)/src/libopensc/libopensc.la \
 	$(top_builddir)/src/common/libscdl.la \
 	$(top_builddir)/src/common/libcompat.la \
@@ -100,7 +104,7 @@ edo2_pkcs11_lifecycle_SOURCES = edo2-pkcs11-lifecycle.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-display.c
 edo2_pkcs11_lifecycle_LDADD = $(OPTIONAL_OPENSSL_LIBS)
 edo2_pkcs11_lifecycle_CFLAGS = $(AM_CFLAGS) -ffunction-sections -fdata-sections
-edo2_pkcs11_lifecycle_LDFLAGS = -Wl,--gc-sections \
+edo2_pkcs11_lifecycle_LDFLAGS = -Wl,--gc-sections -Wl,--wrap=list_append -Wl,--wrap=calloc \
 	-Wl,--wrap=sc_edo2_pace_generation -Wl,--wrap=sc_edo2_pin1_is_authenticated \
 	-Wl,--wrap=sc_edo2_pin2_is_authenticated \
 	-Wl,--wrap=sc_edo2_end_pace \

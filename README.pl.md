@@ -6,7 +6,7 @@
 
 Eksperymentalna obsługa polskiego dowodu osobistego z warstwą elektroniczną (e-Dowód 2.1) w systemie Linux, oparta na [OpenSC 0.27.1](https://github.com/OpenSC/OpenSC/tree/0.27.1).
 
-**Status:** kwalifikacja v0.2.0 zakończona. Projekt jest niezależnym forkiem OpenSC.
+**Status:** kwalifikacja kandydata v0.3.0 zakończona. Projekt jest niezależnym forkiem OpenSC.
 
 ## Funkcje
 
@@ -17,7 +17,7 @@ Eksperymentalna obsługa polskiego dowodu osobistego z warstwą elektroniczną (
 - Opcjonalne automatyczne PACE z CAN i dokładną nazwą czytnika.
 - Kontrola cyklu życia sesji i zabezpieczenia przed automatycznym ponawianiem wrażliwych poleceń uwierzytelniających.
 
-Pakiety Debiana zakwalifikowano z Firefoxem (PIN1) i pyHanko 0.38.2 (PIN2, PAdES) przez systemowy moduł PKCS#11. Zobacz [instrukcję użytkownika](README.edo2.md) i [informacje o wydaniu](RELEASE-NOTES-0.2.0.md).
+Izolowany kandydat v0.3.0 przeszedł kwalifikację PIN1/PIN2, cyklu życia sesji i PIN2 PAdES w pyHanko. Firefox z systemowym modułem zakwalifikowano wcześniej dla v0.2.0. Zobacz [instrukcję użytkownika](README.edo2.md) i [informacje o wydaniu](RELEASE-NOTES-0.3.0.md).
 
 ## Kompilacja na Debianie 13
 

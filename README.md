@@ -6,7 +6,7 @@
 
 Experimental support for the Polish electronic identity card (e-Dowód 2.1) on Linux, based on [OpenSC 0.27.1](https://github.com/OpenSC/OpenSC/tree/0.27.1).
 
-**Status:** v0.2.0 qualification complete. This is an independent fork of OpenSC.
+**Status:** v0.3.0 candidate qualification complete. This is an independent fork of OpenSC.
 
 ## Features
 
@@ -17,7 +17,7 @@ Experimental support for the Polish electronic identity card (e-Dowód 2.1) on L
 - Optional automatic PACE with a configured CAN and exact reader name.
 - Session lifecycle tracking and safeguards against automatic retries of sensitive authentication commands.
 
-The Debian packages were qualified with Firefox PIN1 and pyHanko 0.38.2 PIN2 PAdES via the system PKCS#11 module. See the [user guide](README.edo2.md) and [v0.2.0 release notes](RELEASE-NOTES-0.2.0.md).
+v0.3.0 was qualified with the isolated candidate for PIN1/PIN2 signing, session lifecycle and pyHanko PIN2 PAdES. Firefox PIN1 with the installed Debian pair was previously qualified in v0.2.0. See the [user guide](README.edo2.md) and [v0.3.0 release notes](RELEASE-NOTES-0.3.0.md).
 
 ## Build on Debian 13
 

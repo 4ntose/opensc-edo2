@@ -89,7 +89,84 @@ static void test_pcsc_event_counter(void)
 	assert(!sc_pcsc_event_counter_update(&state, 1, 1, 41));
 }
 
+/* Keep desktop/D-Bus workers out of the in-process lifecycle fixture. */
+void __wrap_sc_notify_init(void) {}
+void __wrap_sc_notify_close(void) {}
+
 static bool fixture_pin1_authenticated;
+static bool mock_login_transport;
+static int mock_verify_rc;
+
+static bool mock_publication_failure;
+static unsigned int auto_pace_calls, ended_pace_calls;
+
+int __real_sc_edo2_auto_pace_from_config_after_app(sc_card_t *, const struct sc_app_info *, int *);
+int __wrap_sc_edo2_auto_pace_from_config_after_app(sc_card_t *card,
+		const struct sc_app_info *app, int *configured)
+{
+	if (!mock_publication_failure)
+		return __real_sc_edo2_auto_pace_from_config_after_app(card, app, configured);
+	auto_pace_calls++;
+	*configured = 1;
+	return SC_SUCCESS;
+}
+
+void __real_sc_edo2_end_pace(sc_card_t *);
+void __wrap_sc_edo2_end_pace(sc_card_t *card)
+{
+	if (mock_publication_failure)
+		ended_pace_calls++;
+	else
+		__real_sc_edo2_end_pace(card);
+}
+
+int __real_sc_pkcs15_search_objects(sc_pkcs15_card_t *, sc_pkcs15_search_key_t *,
+		sc_pkcs15_object_t **, size_t);
+int __wrap_sc_pkcs15_search_objects(sc_pkcs15_card_t *p15, sc_pkcs15_search_key_t *key,
+		sc_pkcs15_object_t **objects, size_t count)
+{
+	if (mock_publication_failure)
+		return SC_ERROR_TRANSMIT_FAILED;
+	return __real_sc_pkcs15_search_objects(p15, key, objects, count);
+}
+
+int __real_sc_lock(sc_card_t *);
+int __real_sc_unlock(sc_card_t *);
+int __real_sc_edo2_pace_is_established(sc_card_t *);
+int __real_sc_pkcs15_verify_pin(sc_pkcs15_card_t *, sc_pkcs15_object_t *,
+		const unsigned char *, size_t);
+
+int __wrap_sc_lock(sc_card_t *card)
+{
+	if (!mock_login_transport)
+		return __real_sc_lock(card);
+	card->lock_count++;
+	return SC_SUCCESS;
+}
+
+int __wrap_sc_unlock(sc_card_t *card)
+{
+	if (!mock_login_transport)
+		return __real_sc_unlock(card);
+	assert(card->lock_count > 0);
+	card->lock_count--;
+	return SC_SUCCESS;
+}
+
+int __wrap_sc_edo2_pace_is_established(sc_card_t *card)
+{
+	return mock_login_transport ? 1 : __real_sc_edo2_pace_is_established(card);
+}
+
+int __wrap_sc_pkcs15_verify_pin(sc_pkcs15_card_t *p15, sc_pkcs15_object_t *obj,
+		const unsigned char *pin, size_t length)
+{
+	if (!mock_login_transport)
+		return __real_sc_pkcs15_verify_pin(p15, obj, pin, length);
+	fixture_pin1_authenticated = mock_verify_rc == SC_SUCCESS;
+	return mock_verify_rc;
+}
+
 
 int __wrap_sc_edo2_pin1_is_authenticated(struct sc_card *card)
 {
@@ -359,6 +436,89 @@ static void *pace_claim_thread(void *arg)
 		pace_claim_winners++;
 	sc_pkcs11_unlock();
 	return NULL;
+}
+#endif
+
+#if defined(HAVE_PTHREAD) && defined(PKCS11_THREAD_LOCKING) && defined(PCSCLITE_GOOD)
+static pthread_mutex_t event_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t event_cond = PTHREAD_COND_INITIALIZER;
+static bool event_entered, event_continue;
+static unsigned int event_cleanups;
+
+static int fixture_wait(struct sc_context *ctx, unsigned int mask, sc_reader_t **reader,
+		unsigned int *event, int timeout, void **states)
+{
+	(void)ctx;
+	(void)reader;
+	(void)event;
+	if (!mask) {
+		assert(*states != NULL);
+		free(*states);
+		*states = NULL;
+		event_cleanups++;
+		return SC_SUCCESS;
+	}
+	assert(timeout > 0);
+	*states = malloc(1);
+	assert(*states);
+	assert(pthread_mutex_lock(&event_mutex) == 0);
+	event_entered = true;
+	assert(pthread_cond_signal(&event_cond) == 0);
+	while (!event_continue)
+		assert(pthread_cond_wait(&event_cond, &event_mutex) == 0);
+	assert(pthread_mutex_unlock(&event_mutex) == 0);
+	return SC_ERROR_EVENT_TIMEOUT;
+}
+
+static void *fixture_waiter(void *arg)
+{
+	CK_SLOT_ID untouched = 123;
+	*(CK_RV *)arg = C_WaitForSlotEvent(0, &untouched, NULL);
+	assert(untouched == 123);
+	return NULL;
+}
+
+static void *fixture_finalizer(void *arg)
+{
+	*(CK_RV *)arg = C_Finalize(NULL);
+	return NULL;
+}
+
+static void check_wait_finalize(void)
+{
+	struct sc_reader_operations ops = { .wait_for_event = fixture_wait };
+	struct sc_reader_driver driver = { .ops = &ops };
+	CK_C_INITIALIZE_ARGS args = { .flags = CKF_OS_LOCKING_OK };
+	pthread_t waiter, finalizer;
+	CK_RV wait_rv, finalize_rv, rv;
+	CK_SLOT_ID untouched = 321;
+
+	context = calloc(1, sizeof(*context));
+	assert(context && list_init(&context->readers) == 0);
+	context->reader_driver = &driver;
+	assert(list_init(&sessions) == 0 && list_init(&virtual_slots) == 0);
+	assert(sc_pkcs11_init_lock(&args) == CKR_OK);
+	assert(C_WaitForSlotEvent(CKF_DONT_BLOCK, &untouched, NULL) == CKR_NO_EVENT);
+	assert(untouched == 321);
+	assert(pthread_mutex_lock(&event_mutex) == 0);
+	assert(pthread_create(&waiter, NULL, fixture_waiter, &wait_rv) == 0);
+	while (!event_entered)
+		assert(pthread_cond_wait(&event_cond, &event_mutex) == 0);
+	assert(C_WaitForSlotEvent(0, &untouched, NULL) == CKR_FUNCTION_FAILED);
+	assert(pthread_create(&finalizer, NULL, fixture_finalizer, &finalize_rv) == 0);
+	/* The second-wait rejection changes only after finalization starts. */
+	do {
+		rv = C_WaitForSlotEvent(0, &untouched, NULL);
+		assert(rv == CKR_FUNCTION_FAILED || rv == CKR_CRYPTOKI_NOT_INITIALIZED);
+	} while (rv == CKR_FUNCTION_FAILED);
+	assert(untouched == 321 && event_cleanups == 0);
+	event_continue = true;
+	assert(pthread_cond_signal(&event_cond) == 0);
+	assert(pthread_mutex_unlock(&event_mutex) == 0);
+	assert(pthread_join(waiter, NULL) == 0);
+	assert(pthread_join(finalizer, NULL) == 0);
+	assert(wait_rv == CKR_CRYPTOKI_NOT_INITIALIZED && finalize_rv == CKR_OK);
+	assert(context == NULL && event_cleanups == 1);
 }
 #endif
 
@@ -702,10 +862,18 @@ int main(void)
 			slot = candidate;
 	}
 	assert(slot);
-	slot->login_user = CKU_USER;
-	slot->edo2_pace_generation = fixture_pace_generation;
-	slot->edo2_pin1_generation = fixture_pace_generation;
-	fixture_pin1_authenticated = true;
+	/* Real framework path, no physical transport. Failed VERIFY must
+	 * relinquish the per-role transaction acquired before it. */
+	p11card.framework = &framework_pkcs15;
+	sc_pkcs11_conf.lock_login = 1;
+	mock_login_transport = true;
+	mock_verify_rc = SC_ERROR_PIN_CODE_INCORRECT;
+	assert(C_Login(find_session, CKU_USER, (CK_UTF8CHAR_PTR)"xxxx", 4)
+			== CKR_PIN_INCORRECT);
+	assert(card.lock_count == 0 && !slot->edo2_login_lock);
+	mock_verify_rc = SC_SUCCESS;
+	assert(C_Login(find_session, CKU_USER, (CK_UTF8CHAR_PTR)"xxxx", 4) == CKR_OK);
+	assert(card.lock_count == 1 && slot->edo2_login_lock);
 	assert(C_FindObjectsInit(find_session, &find_private_key, 1) == CKR_OK);
 	assert(C_FindObjects(find_session, &found_handle, 1, &found) == CKR_OK);
 	assert(found == 1); /* Same real PKCS#11 object appears after auth. */
@@ -719,8 +887,44 @@ int main(void)
 	assert(sign_value); /* CKA_SIGN uses the fixture's PKCS#15 sign usage. */
 	assert(key_attributes[3].ulValueLen == private_key_info.id.len);
 	assert(key_id[0] == private_key_info.id.value[0]);
-	fixture_pin1_authenticated = false;
+	{
+		CK_OBJECT_HANDLE old = found_handle;
+		CK_SESSION_HANDLE sibling;
+		assert(C_OpenSession(pin_slot_id, CKF_SERIAL_SESSION, NULL, NULL, &sibling)
+				== CKR_OK);
+		assert(C_Login(sibling, CKU_USER, (CK_UTF8CHAR_PTR)"xxxx", 4)
+				== CKR_USER_ALREADY_LOGGED_IN);
+		assert(card.lock_count == 1);
+		assert(C_FindObjectsInit(find_session, &find_private_key, 1) == CKR_OK);
+		assert(C_Logout(sibling) == CKR_OK);
+		assert(card.lock_count == 0 && !slot->edo2_login_lock);
+		assert(C_FindObjects(find_session, &found_handle, 1, &found)
+				== CKR_OPERATION_NOT_INITIALIZED);
+		assert(C_GetAttributeValue(find_session, old, key_attributes, 1)
+				== CKR_OBJECT_HANDLE_INVALID);
+		assert(C_Login(sibling, CKU_USER, (CK_UTF8CHAR_PTR)"xxxx", 4) == CKR_OK);
+		assert(C_GetAttributeValue(find_session, old, key_attributes, 1)
+				== CKR_OBJECT_HANDLE_INVALID);
+		assert(C_FindObjectsInit(find_session, &find_private_key, 1) == CKR_OK);
+		assert(C_FindObjects(find_session, &found_handle, 1, &found) == CKR_OK);
+		assert(found == 1 && found_handle != old);
+		assert(C_FindObjectsFinal(find_session) == CKR_OK);
+		assert(C_CloseSession(sibling) == CKR_OK && card.lock_count == 1);
+	}
 	assert(C_CloseSession(find_session) == CKR_OK);
+	assert(card.lock_count == 0 && !slot->edo2_login_lock);
+	assert(C_OpenSession(pin_slot_id, CKF_SERIAL_SESSION, NULL, NULL, &find_session)
+			== CKR_OK);
+	assert(C_Login(find_session, CKU_USER, (CK_UTF8CHAR_PTR)"xxxx", 4) == CKR_OK);
+	reader.flags |= SC_READER_TRANSPORT_LOST;
+	assert(C_FindObjectsInit(find_session, &find_private_key, 1)
+			== CKR_SESSION_HANDLE_INVALID);
+	assert(card.lock_count == 0 && !slot->edo2_login_lock);
+	reader.flags &= ~SC_READER_TRANSPORT_LOST;
+	mock_login_transport = false;
+	sc_pkcs11_conf.lock_login = 0;
+	p11card.framework = NULL;
+	fixture_pin1_authenticated = false;
 	list_destroy(&sessions);
 	fixture_pace_generation = 0;
 	cleanup_slots(&bootstrap);
@@ -852,7 +1056,8 @@ int main(void)
 
 		/* A failed configured attempt remains blocked across confirmed absence
 		 * and token teardown; it must not inherit a retry after reinsertion. */
-		sc_pkcs11_edo2_pace_try_begin(&reader);
+		sc_pkcs11_edo2_pace_confirm_absence(&reader);
+		assert(sc_pkcs11_edo2_pace_try_begin(&reader));
 		sc_pkcs11_edo2_pace_try_complete(&reader, 1,
 				SC_ERROR_SECURITY_STATUS_NOT_SATISFIED);
 		assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
@@ -862,6 +1067,35 @@ int main(void)
 		assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
 	}
 	cleanup_slots(&bootstrap);
+
+	/* Auto-PACE can succeed while protected discovery fails. This
+	 * consumes the attempt and must never publish an authenticated slot. */
+	{
+		static const unsigned char aid[] = { 0xa0, 0, 0, 2, 0x47, 0x10, 1 };
+		struct sc_app_info app = { 0 };
+		struct { struct sc_pkcs15_object *auth_obj; } auth_slot = { &pin };
+
+		setup_slots(&bootstrap, &p11card, &reader, 0);
+		memcpy(app.aid.value, aid, sizeof(aid));
+		app.aid.len = sizeof(aid);
+		card.app[0] = &app;
+		card.app_count = 1;
+		bootstrap.fw_data = &auth_slot;
+		bootstrap.login_user = -1;
+		fixture_identity_rc = SC_ERROR_OBJECT_NOT_FOUND;
+		(void)sc_pkcs11_test_edo2_publish_pin1_after_can(&bootstrap, &p15card);
+		mock_publication_failure = true;
+		assert(framework_pkcs15.post_detect(&p11card) != CKR_OK);
+		assert(auto_pace_calls == 1 && ended_pace_calls == 1);
+		assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
+		assert(bootstrap.login_user == -1 && list_size(&virtual_slots) == 1);
+		assert(framework_pkcs15.post_detect(&p11card) == CKR_OK);
+		assert(auto_pace_calls == 1);
+		mock_publication_failure = false;
+		card.app_count = 0;
+		card.app[0] = NULL;
+		cleanup_slots(&bootstrap);
+	}
 
 	/* Exercise the missed PRESENT -> EMPTY -> PRESENT case through production
 	 * card_detect(). The physical EMPTY edge occurs between its samples, so
@@ -940,9 +1174,43 @@ int main(void)
 	assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
 	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
 
-	/* Reattachment can have a fresh counter baseline and no sampled EMPTY.
-	 * A transport error alone must leave the successful latch intact. */
+	/* A stale completion and a reset cannot clear FAILED. */
 	sc_pkcs11_edo2_pace_try_complete(&reader, 1, SC_SUCCESS);
+	reader.flags |= SC_READER_CARD_RESET_CONFIRMED;
+	lifecycle_presence_samples[0] = SC_READER_CARD_PRESENT;
+	lifecycle_presence_samples[1] = SC_READER_CARD_PRESENT;
+	lifecycle_presence_count = 2;
+	lifecycle_presence_index = 0;
+	assert(card_detect(&reader) != CKR_OK);
+	assert(lifecycle_presence_index == 2);
+	assert(!(reader.flags & SC_READER_CARD_RESET_CONFIRMED));
+	assert(bootstrap.edo2_auto_pace_state == SC_PKCS11_EDO2_PACE_FAILED);
+	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+
+	/* Independent fixture: previous auto-PACE succeeded. Losing the PC/SC
+	 * context or seeing an error cannot rearm it, even with the card present. */
+	bootstrap.edo2_auto_pace_state = SC_PKCS11_EDO2_PACE_SUCCEEDED;
+	reader.flags |= SC_READER_TRANSPORT_LOST | SC_READER_CARD_RESET_CONFIRMED;
+	lifecycle_presence_index = 0;
+	assert(card_detect(&reader) != CKR_OK);
+	assert(lifecycle_presence_index == 2);
+	assert(!(reader.flags & SC_READER_TRANSPORT_LOST));
+	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+
+	/* A confirmed reset rearms once without a sampled EMPTY. */
+	reader.flags |= SC_READER_CARD_RESET_CONFIRMED;
+	lifecycle_presence_index = 0;
+	assert(card_detect(&reader) != CKR_OK);
+	assert(lifecycle_presence_index == 2);
+	assert(sc_pkcs11_edo2_pace_try_begin(&reader));
+	sc_pkcs11_edo2_pace_try_complete(&reader, 1, SC_SUCCESS);
+	assert(!(reader.flags & SC_READER_CARD_RESET_CONFIRMED));
+	lifecycle_presence_index = 0;
+	lifecycle_presence_count = 1;
+	assert(card_detect(&reader) != CKR_OK);
+	assert(lifecycle_presence_index == 1);
+	assert(!sc_pkcs11_edo2_pace_try_begin(&reader));
+
 	lifecycle_presence_samples[0] = SC_ERROR_READER_DETACHED;
 	lifecycle_presence_count = 1;
 	lifecycle_presence_index = 0;
@@ -973,7 +1241,7 @@ int main(void)
 
 	/* A direct EMPTY observation through card_detect() clears a successful
 	 * latch; the same observation must never clear a failed-PACE latch. */
-	sc_pkcs11_edo2_pace_try_complete(&reader, 1, SC_SUCCESS);
+	bootstrap.edo2_auto_pace_state = SC_PKCS11_EDO2_PACE_SUCCEEDED;
 	lifecycle_presence_samples[0] = 0;
 	lifecycle_presence_count = 1;
 	lifecycle_presence_index = 0;
@@ -1014,9 +1282,13 @@ int main(void)
 	cleanup_slots(&bootstrap);
 
 #ifdef HAVE_PTHREAD
+	assert(sc_pkcs11_lock() == CKR_OK);
 	sc_pkcs11_free_lock();
 #endif
 	context = NULL;
+#if defined(HAVE_PTHREAD) && defined(PKCS11_THREAD_LOCKING) && defined(PCSCLITE_GOOD)
+	check_wait_finalize();
+#endif
 	puts("production eDO2 PKCS#11 lifecycle: PASS (PIN1 publication, counter generation, missed-edge handling, single retry, concurrent enumeration, FAILED latch)");
 	return 0;
 }

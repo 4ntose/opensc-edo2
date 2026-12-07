@@ -198,6 +198,16 @@ CK_RV restore_login_state(struct sc_pkcs11_slot *slot)
 	return r;
 }
 
+/* Allocated under the module lock; do not reuse after C_Finalize. */
+CK_OBJECT_HANDLE pkcs11_edo2_next_object_handle(void)
+{
+	static CK_OBJECT_HANDLE next = 1;
+
+	if (next == CK_INVALID_HANDLE)
+		return CK_INVALID_HANDLE;
+	return next++;
+}
+
 CK_RV reset_login_state(struct sc_pkcs11_slot *slot, CK_RV rv)
 {
 	if (pkcs11_edo2_slot(slot)) {

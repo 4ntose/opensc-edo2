@@ -344,7 +344,7 @@ int sc_pkcs15_verify_pin_with_session_pin(struct sc_pkcs15_card *p15card,
 {
 	struct sc_context *ctx = p15card->card->ctx;
 	struct sc_pkcs15_auth_info *auth_info = (struct sc_pkcs15_auth_info *)pin_obj->data;
-	int r;
+	int r, unlock_result;
 	sc_card_t *card;
 	struct sc_pin_cmd_data data;
 
@@ -461,7 +461,13 @@ int sc_pkcs15_verify_pin_with_session_pin(struct sc_pkcs15_card *p15card,
 	}
 
 out:
-	sc_unlock(card);
+	unlock_result = sc_unlock(card);
+	if (r == SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2 &&
+			unlock_result != SC_SUCCESS) {
+		if (sessionpinlen)
+			*sessionpinlen = 0;
+		r = unlock_result;
+	}
 	LOG_FUNC_RETURN(ctx, r);
 }
 

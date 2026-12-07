@@ -1,6 +1,6 @@
 # OpenSC eDO2 roadmap
 
-- **v0.3.0** — Logout, session management, and stability.
+- **v0.3.0** — Logout, session management, and stability. Candidate qualified.
 - **v0.3.1** — Requalify LibreOffice and Okular, improve NSS compatibility,
   and investigate certificate trust diagnostics.
 - **v0.4.0** — Review the code, update documentation, and prepare the changes

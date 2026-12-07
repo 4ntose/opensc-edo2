@@ -375,6 +375,10 @@ struct sc_reader_driver {
 #define SC_READER_CARD_GENERATION_CHANGED 0x00000080
 /* The reader disappeared from a live resource-manager context. */
 #define SC_READER_REMOVAL_CONFIRMED 0x00000100
+/* A successful explicit reset or a PC/SC reset notification. */
+#define SC_READER_CARD_RESET_CONFIRMED 0x00000200
+/* The resource-manager context was lost; this does not prove a reset. */
+#define SC_READER_TRANSPORT_LOST 0x00000400
 #define SC_READER_CARD_INUSE		0x00000004
 #define SC_READER_CARD_EXCLUSIVE	0x00000008
 #define SC_READER_HAS_WAITING_AREA	0x00000010

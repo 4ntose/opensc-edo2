@@ -8,12 +8,22 @@
 #include <string.h>
 
 #include "libopensc/internal.h"
+#include "libopensc/pkcs15.h"
 
 static int transmit_count;
 static int transmit_result;
 static int unwrap_result;
 static int reset_result;
 static int lock_reports_reset;
+static int unlock_result;
+static int verify_count;
+static sc_reader_t *transaction_owner;
+
+static int mock_presence(sc_reader_t *reader)
+{
+	(void)reader;
+	return SC_ERROR_READER_DETACHED;
+}
 
 static int mock_transmit(sc_reader_t *reader, sc_apdu_t *apdu)
 {
@@ -29,10 +39,13 @@ static int mock_transmit(sc_reader_t *reader, sc_apdu_t *apdu)
 static int mock_lock(sc_reader_t *reader)
 {
 	(void)reader;
+	if (transaction_owner)
+		return SC_ERROR_READER_LOCKED;
 	if (lock_reports_reset) {
 		lock_reports_reset = 0;
 		return SC_ERROR_CARD_RESET;
 	}
+	transaction_owner = reader;
 	return SC_SUCCESS;
 }
 
@@ -45,8 +58,48 @@ static int mock_lost_sm(sc_card_t *card, int was_reset)
 
 static int mock_unlock(sc_reader_t *reader)
 {
-	(void)reader;
+	assert(transaction_owner == reader);
+	transaction_owner = NULL;
+	return unlock_result;
+}
+
+static int mock_verify(sc_card_t *card, struct sc_pin_cmd_data *data,
+		int *tries_left)
+{
+	(void)tries_left;
+	assert(data->cmd == SC_PIN_CMD_VERIFY);
+	assert(transaction_owner == card->reader);
+	verify_count++;
 	return SC_SUCCESS;
+}
+
+static void test_transaction_end(sc_card_t *card)
+{
+	struct sc_pkcs15_card p15 = { .card = card };
+	struct sc_pkcs15_auth_info auth = { 0 };
+	struct sc_pkcs15_object pin = { .data = &auth };
+	sc_reader_t second_reader = *card->reader;
+	sc_card_t second_card = *card;
+	unsigned int i;
+
+	second_card.reader = &second_reader;
+	for (i = 0; i < 2048; i++) {
+		assert(sc_lock(card) == SC_SUCCESS);
+		assert(sc_lock(card) == SC_SUCCESS);
+		assert(sc_unlock(card) == SC_SUCCESS);
+		assert(sc_lock(&second_card) == SC_ERROR_READER_LOCKED);
+		assert(second_card.lock_count == 0);
+		assert(sc_unlock(card) == SC_SUCCESS);
+		assert(sc_lock(&second_card) == SC_SUCCESS);
+		assert(sc_unlock(&second_card) == SC_SUCCESS);
+		assert(!transaction_owner);
+	}
+
+	unlock_result = SC_ERROR_TRANSMIT_FAILED;
+	assert(sc_pkcs15_verify_pin(&p15, &pin, NULL, 0)
+			== SC_ERROR_TRANSMIT_FAILED);
+	assert(verify_count == 1 && card->lock_count == 0 && !transaction_owner);
+	unlock_result = SC_SUCCESS;
 }
 
 static int mock_reset(sc_reader_t *reader, int cold_reset)
@@ -120,7 +173,8 @@ int main(void)
 		.transmit = mock_transmit,
 		.lock = mock_lock,
 		.unlock = mock_unlock,
-		.reset = mock_reset
+		.reset = mock_reset,
+		.detect_card_presence = mock_presence
 	};
 	static struct sc_card_operations card_ops;
 	sc_context_t ctx;
@@ -147,6 +201,7 @@ int main(void)
 	transmit_result = SC_SUCCESS;
 	unwrap_result = SC_SUCCESS;
 	reset_result = SC_ERROR_INTERNAL;
+	assert(sc_detect_card_presence(&reader) == SC_ERROR_READER_DETACHED);
 
 	/* A failure while encoding latches SM before anything reaches the reader. */
 	assert(transmit_case2(&card, 0xB0, 0) == SC_ERROR_SM_ENCRYPT_FAILED);
@@ -251,6 +306,35 @@ int main(void)
 	assert(card.sm_ctx.sm_mode == SM_MODE_NONE);
 	card.type = 0;
 	card.ops->card_reader_lock_obtained = NULL;
+
+	/* An explicit reset is distinguished from a failed reset. */
+	card.type = SC_CARD_TYPE_EDO2;
+	card.reader->flags = 0;
+	reset_result = SC_ERROR_TRANSMIT_FAILED;
+	assert(sc_reset(&card, 0) == SC_ERROR_TRANSMIT_FAILED);
+	assert(!(card.reader->flags & SC_READER_CARD_RESET_CONFIRMED));
+	reset_result = SC_SUCCESS;
+	assert(sc_reset(&card, 0) == SC_SUCCESS);
+	assert(card.reader->flags & SC_READER_CARD_RESET_CONFIRMED);
+	card.type = 0;
+
+	/* A reattachment error inside a wrapped exchange does not replay
+	 * the command or fall back to plaintext on the new handle. */
+	card.type = SC_CARD_TYPE_EDO2;
+	card.sm_ctx.sm_flags = SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED;
+	card.sm_ctx.sm_mode = SM_MODE_TRANSMIT;
+	card.sm_ctx.ops.get_sm_apdu = wrap_copy;
+	card.sm_ctx.ops.free_sm_apdu = unwrap_copy;
+	transmit_result = SC_ERROR_READER_REATTACHED;
+	assert(transmit_case2(&card, 0xB0, 0) == SC_ERROR_READER_REATTACHED);
+	assert(transmit_count == before + 1);
+	before = transmit_count;
+	transmit_result = SC_SUCCESS;
+	assert(transmit_case2(&card, 0xB0, 0) == SC_ERROR_CARD_RESET_REQUIRED);
+	assert(transmit_count == before);
+	card.ops->pin_cmd = mock_verify;
+	test_transaction_end(&card);
+	card.type = 0;
 
 	/* Reader-managed channels and other non-opted-in cards retain core behavior. */
 	card.sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED

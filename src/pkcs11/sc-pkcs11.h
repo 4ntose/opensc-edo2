@@ -137,7 +137,10 @@ struct sc_pkcs11_object {
 
 #define SC_PKCS11_OBJECT_SEEN	0x0001
 #define SC_PKCS11_OBJECT_HIDDEN	0x0002
+#define SC_PKCS11_OBJECT_EDO2_PRIVATE 0x0004
 #define SC_PKCS11_OBJECT_RECURS	0x8000
+
+CK_OBJECT_HANDLE pkcs11_edo2_next_object_handle(void);
 
 
 /*
@@ -183,6 +186,7 @@ struct sc_pkcs11_framework_ops {
 	/* Optional hook run once after all applications on a newly detected card
 	 * have been bound and their tokens created, before enumeration returns. */
 	CK_RV (*post_detect)(struct sc_pkcs11_card *);
+	void (*release_login_lock)(struct sc_pkcs11_slot *);
 };
 
 /*
@@ -205,6 +209,9 @@ struct sc_pkcs11_card {
 	/* List of supported mechanisms */
 	struct sc_pkcs11_mechanism_type **mechanisms;
 	unsigned int nmechanisms;
+
+	/* Nonzero while a protected channel is published to PKCS#11. */
+	uint64_t edo2_published_generation;
 
 	/* Number of virtual slots the card occupies */
 	unsigned int num_slots;
@@ -230,6 +237,7 @@ struct sc_pkcs11_slot {
 	uint64_t edo2_pace_generation;	/* Generation authenticated in this slot. */
 	uint64_t edo2_pin1_generation;	/* PIN1 authorization generation for eDO2. */
 	uint64_t edo2_pin2_generation;	/* PIN2 authorization generation for eDO2. */
+	unsigned int edo2_login_lock; /* One lock_login acquisition owned by this slot. */
 	unsigned int edo2_role;		/* eDO2 logical token role, otherwise zero. */
 	unsigned int edo2_bootstrap_hidden;	/* Auto-PACE consumed the bootstrap CAN token. */
 	enum sc_pkcs11_edo2_pace_state edo2_auto_pace_state; /* reader-scoped. */

@@ -54,6 +54,27 @@ pkcs11_edo2_retry_flags(int tries_left, int max_tries)
 	return 0;
 }
 
+static inline void
+pkcs11_edo2_release_login_lock(struct sc_pkcs11_slot *slot)
+{
+	if (slot->edo2_login_lock && slot->p11card && slot->p11card->framework &&
+			slot->p11card->framework->release_login_lock)
+		slot->p11card->framework->release_login_lock(slot);
+}
+
+static inline void
+pkcs11_edo2_clear_private_handles(struct sc_pkcs11_slot *slot)
+{
+	size_t i;
+
+	for (i = 0; i < list_size(&slot->objects); i++) {
+		struct sc_pkcs11_object *object = list_get_at(&slot->objects, i);
+
+		if (object->flags & SC_PKCS11_OBJECT_EDO2_PRIVATE)
+			object->handle = CK_INVALID_HANDLE;
+	}
+}
+
 /* Called under the PKCS#11 lock. */
 static inline void
 pkcs11_edo2_invalidate(struct sc_pkcs11_slot *slot, list_t *session_list)
@@ -64,6 +85,8 @@ pkcs11_edo2_invalidate(struct sc_pkcs11_slot *slot, list_t *session_list)
 	slot->edo2_pin1_generation = 0;
 	slot->edo2_pin2_generation = 0;
 	slot->login_user = -1;
+	pkcs11_edo2_release_login_lock(slot);
+	pkcs11_edo2_clear_private_handles(slot);
 	pop_all_login_states(slot);
 	for (i = 0; i < list_size(session_list); i++) {
 		struct sc_pkcs11_session *session = list_get_at(session_list, i);
@@ -169,10 +192,12 @@ pkcs11_edo2_logout(struct sc_pkcs11_slot *slot, list_t *session_list)
 		else
 			slot->edo2_pin2_generation = 0;
 		slot->login_user = -1;
+		pkcs11_edo2_clear_private_handles(slot);
 		if (is_pin1)
 			sc_edo2_clear_pin1_authentication(slot->p11card->card);
 		else
 			sc_edo2_clear_pin2_authentication(slot->p11card->card);
+		pkcs11_edo2_release_login_lock(slot);
 		pop_all_login_states(slot);
 		for (i = 0; i < list_size(session_list); i++) {
 			struct sc_pkcs11_session *session = list_get_at(session_list, i);
@@ -184,6 +209,7 @@ pkcs11_edo2_logout(struct sc_pkcs11_slot *slot, list_t *session_list)
 		}
 		return;
 	}
+	slot->p11card->edo2_published_generation = 0;
 	sc_edo2_end_pace(slot->p11card->card);
 	pkcs11_edo2_invalidate_card(slot, session_list);
 }
@@ -199,6 +225,8 @@ pkcs11_edo2_failed_pin1(struct sc_pkcs11_slot *slot, list_t *session_list)
 	if (slot->p11card && slot->p11card->card)
 		sc_edo2_clear_pin1_authentication(slot->p11card->card);
 	slot->login_user = -1;
+	pkcs11_edo2_release_login_lock(slot);
+	pkcs11_edo2_clear_private_handles(slot);
 	pop_all_login_states(slot);
 	for (i = 0; i < list_size(session_list); i++) {
 		struct sc_pkcs11_session *session = list_get_at(session_list, i);
@@ -221,6 +249,8 @@ pkcs11_edo2_failed_pin2(struct sc_pkcs11_slot *slot, list_t *session_list)
 	if (slot->p11card && slot->p11card->card)
 		sc_edo2_clear_pin2_authentication(slot->p11card->card);
 	slot->login_user = -1;
+	pkcs11_edo2_release_login_lock(slot);
+	pkcs11_edo2_clear_private_handles(slot);
 	pop_all_login_states(slot);
 	for (i = 0; i < list_size(session_list); i++) {
 		struct sc_pkcs11_session *session = list_get_at(session_list, i);
@@ -304,6 +334,8 @@ static inline int
 pkcs11_edo2_object_visible(const struct sc_pkcs11_slot *slot,
 		const struct sc_pkcs11_object *object)
 {
+	if (pkcs11_edo2_slot(slot) && (object->flags & SC_PKCS11_OBJECT_EDO2_PRIVATE))
+		return object->handle != CK_INVALID_HANDLE && pkcs11_edo2_authenticated(slot);
 	return !pkcs11_edo2_slot(slot) || (const void *)object == (const void *)slot->profile ||
 		(slot->edo2_pace_generation &&
 		 slot->edo2_pace_generation == sc_edo2_pace_generation(slot->p11card->card));

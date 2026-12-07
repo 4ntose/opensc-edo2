@@ -29,6 +29,7 @@
 
 #include "internal.h"
 #include "asn1.h"
+#include "card-edo2.h"
 
 /*********************************************************************/
 /*   low level APDU handling functions                               */
@@ -551,9 +552,10 @@ sc_transmit(sc_card_t *card, sc_apdu_t *apdu)
 
 int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 {
-	int r = SC_SUCCESS;
+	int r = SC_SUCCESS, unlock_result;
 #ifdef ENABLE_SM
 	int edo2_requires_sm;
+	uint64_t edo2_generation;
 #endif
 
 	if (card == NULL || apdu == NULL)
@@ -570,6 +572,7 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 		return SC_ERROR_INVALID_ARGUMENTS;
 
 #ifdef ENABLE_SM
+	edo2_generation = sc_edo2_pace_generation(card);
 	edo2_requires_sm = card->type == SC_CARD_TYPE_EDO2 &&
 			(card->sm_ctx.sm_flags & SC_SM_FLAGS_REQUIRED);
 #endif
@@ -582,10 +585,11 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 #ifdef ENABLE_SM
 	/* The reader lock may recover from a reset and clear the SM state.
 	 * An APDU prepared for the previous channel must not go out in clear. */
-	if (edo2_requires_sm && (card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
+	if ((edo2_generation && edo2_generation != sc_edo2_pace_generation(card)) ||
+			(edo2_requires_sm && (card->sm_ctx.sm_mode != SM_MODE_TRANSMIT ||
 			(card->sm_ctx.sm_flags & (SC_SM_FLAGS_REQUIRED |
 				 SC_SM_FLAGS_FAIL_CLOSED | SC_SM_FLAGS_FAILED)) !=
-			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED))) {
+			(SC_SM_FLAGS_REQUIRED | SC_SM_FLAGS_FAIL_CLOSED)))) {
 		if (sc_unlock(card) != SC_SUCCESS)
 			sc_log(card->ctx, "sc_unlock failed");
 		return SC_ERROR_CARD_RESET_REQUIRED;
@@ -664,7 +668,15 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 		r = sc_transmit(card, apdu);
 	}
 
-	if (r == SC_ERROR_CARD_RESET || r == SC_ERROR_READER_REATTACHED) {
+	/* The outer SM exchange owns its wrapped APDU and validates/cleans
+	 * it before the eDO2 channel is torn down. Never retry this APDU. */
+	if (card->type == SC_CARD_TYPE_EDO2) {
+#ifdef ENABLE_SM
+		if (r < 0 && (edo2_generation || edo2_requires_sm) &&
+				!(apdu->flags & SC_APDU_FLAGS_NO_SM))
+			sc_edo2_end_pace(card);
+#endif
+	} else if (r == SC_ERROR_CARD_RESET || r == SC_ERROR_READER_REATTACHED) {
 		/* give card driver a chance to react on resets */
 #ifdef ENABLE_SM
 		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
@@ -674,9 +686,18 @@ int sc_transmit_apdu(sc_card_t *card, sc_apdu_t *apdu)
 	}
 
 	/* all done => release lock */
-	if (sc_unlock(card) != SC_SUCCESS)
+	unlock_result = sc_unlock(card);
+	if (unlock_result != SC_SUCCESS) {
 		sc_log(card->ctx, "sc_unlock failed");
-
+#ifdef ENABLE_SM
+		if ((edo2_generation || edo2_requires_sm) &&
+				!(apdu->flags & SC_APDU_FLAGS_NO_SM)) {
+			sc_edo2_end_pace(card);
+			if (r == SC_SUCCESS)
+				r = unlock_result;
+		}
+#endif
+	}
 	return r;
 }
 

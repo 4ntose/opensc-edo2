@@ -173,7 +173,7 @@ static int use_key(struct sc_pkcs15_card *p15card,
 			 u8 * out, size_t outlen),
 		const u8 * in, size_t inlen, u8 * out, size_t outlen)
 {
-	int r = SC_SUCCESS;
+	int r = SC_SUCCESS, unlock_result;
 	int revalidated_cached_pin = 0;
 	sc_path_t path;
 	LOG_TEST_RET(p15card->card->ctx, get_file_path(obj, &path), "Failed to get key file path.");
@@ -226,7 +226,13 @@ static int use_key(struct sc_pkcs15_card *p15card,
 		}
 	} while (revalidated_cached_pin);
 
-	sc_unlock(p15card->card);
+	unlock_result = sc_unlock(p15card->card);
+	if (r >= 0 && p15card->card->type == SC_CARD_TYPE_EDO2 &&
+			unlock_result != SC_SUCCESS) {
+		if (out && r > 0)
+			sc_mem_clear(out, outlen);
+		r = unlock_result;
+	}
 
 	LOG_FUNC_RETURN(p15card->card->ctx, r);
 }

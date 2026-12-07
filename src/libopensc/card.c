@@ -445,6 +445,10 @@ int sc_reset(sc_card_t *card, int do_cold_reset)
 		return r;
 
 	r = card->reader->ops->reset(card->reader, do_cold_reset);
+	if (r == SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2) {
+		card->reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+		card->reader->flags &= ~SC_READER_TRANSPORT_LOST;
+	}
 	if (r == SC_SUCCESS && card->reset_callback)
 		card->reset_callback(card);
 	else if (r != SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2)
@@ -499,15 +503,13 @@ int sc_lock(sc_card_t *card)
 		r = r != SC_SUCCESS ? r : r2;
 	}
 
-	/* PC/SC can report a reset/reattach and then fail to obtain a new
-	 * transaction. In that case the success-only reader callback cannot
-	 * retire the old eDO2 channel. Leave it fail-closed. */
-	if (r != SC_SUCCESS && card->type == SC_CARD_TYPE_EDO2 &&
-			(was_reset || r == SC_ERROR_CARD_REMOVED ||
-			 r == SC_ERROR_CARD_NOT_PRESENT || r == SC_ERROR_READER_DETACHED))
+	/* A transaction failure can make the old protected context unknown.
+	 * A sharing violation has not started an exchange with the card. */
+	if (r != SC_SUCCESS && r != SC_ERROR_READER_LOCKED &&
+			card->type == SC_CARD_TYPE_EDO2)
 		sc_edo2_end_pace(card);
 
-	if (r == 0 && was_reset > 0) {
+	if (r == 0 && was_reset > 0 && card->type != SC_CARD_TYPE_EDO2) {
 #ifdef ENABLE_SM
 		card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAILED | SC_SM_FLAGS_REQUIRED);
 		if (card->sm_ctx.ops.open)
@@ -527,6 +529,7 @@ int sc_lock(sc_card_t *card)
 int sc_unlock(sc_card_t *card)
 {
 	int r, r2;
+	int end_failed = 0;
 
 	if (!card)
 		return SC_ERROR_INVALID_ARGUMENTS;
@@ -538,18 +541,26 @@ int sc_unlock(sc_card_t *card)
 		LOG_FUNC_RETURN(card->ctx, r);
 
 	if (card->lock_count < 1) {
+		sc_mutex_unlock(card->ctx, card->mutex);
 		LOG_FUNC_RETURN(card->ctx, SC_ERROR_INVALID_ARGUMENTS);
 	}
 	if (--card->lock_count == 0) {
 		/* release reader lock */
-		if (card->reader->ops->unlock != NULL)
+		if (card->reader->ops->unlock != NULL) {
 			r = card->reader->ops->unlock(card->reader);
+			end_failed = r != SC_SUCCESS;
+		}
 	}
 	r2 = sc_mutex_unlock(card->ctx, card->mutex);
 	if (r2 != SC_SUCCESS) {
 		sc_log(card->ctx, "unable to release lock");
 		r = (r == SC_SUCCESS) ? r2 : r;
 	}
+
+	/* An outer transaction can end after the last protected APDU has
+	 * already returned. Its failure still invalidates the channel. */
+	if (end_failed && card->type == SC_CARD_TYPE_EDO2)
+		sc_edo2_end_pace(card);
 
 	return r;
 }

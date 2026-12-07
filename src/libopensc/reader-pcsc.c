@@ -288,6 +288,8 @@ static int pcsc_internal_transmit(sc_reader_t *reader,
 		case SCARD_E_INVALID_HANDLE:
 		case SCARD_E_INVALID_VALUE:
 		case SCARD_E_READER_UNAVAILABLE:
+			reader->flags |= SC_READER_TRANSPORT_LOST;
+			reader->flags &= ~SC_READER_CARD_RESET_CONFIRMED;
 			r = pcsc_connect(reader);
 			LOG_TEST_RET(reader->ctx, r, "Could not connect to card after reattached reader.");
 			/* return failure so that upper layers will be notified */
@@ -296,13 +298,13 @@ static int pcsc_internal_transmit(sc_reader_t *reader,
 			r = pcsc_reconnect(reader, SCARD_LEAVE_CARD);
 			LOG_TEST_RET(reader->ctx, r, "Could not reconnect to card after reattached reader.");
 			/* return failure so that upper layers will be notified */
+			reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+			reader->flags &= ~SC_READER_TRANSPORT_LOST;
 			return SC_ERROR_CARD_RESET;
 		default:
 			/* Translate strange errors from card removal to a proper return code */
-			pcsc_detect_card_presence(reader);
-			if (!(pcsc_detect_card_presence(reader) & SC_READER_CARD_PRESENT))
-				return SC_ERROR_CARD_REMOVED;
-			return SC_ERROR_TRANSMIT_FAILED;
+			r = pcsc_detect_card_presence(reader);
+			return r == 0 ? SC_ERROR_CARD_REMOVED : SC_ERROR_TRANSMIT_FAILED;
 		}
 	}
 	if (!control && dwRecvLength < 2)
@@ -417,6 +419,10 @@ static int refresh_attributes(sc_reader_t *reader)
 				if (rv != (LONG)SCARD_S_SUCCESS) {
 					sc_pcsc_event_counter_invalidate(&priv->event_counter);
 					reader->flags |= SC_READER_CARD_CHANGED;
+					if (rv == (LONG)SCARD_W_RESET_CARD) {
+						reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+						reader->flags &= ~SC_READER_TRANSPORT_LOST;
+					}
 				} else if ((reader->flags & SC_READER_CARD_PRESENT) &&
 						(cstate & SCARD_PRESENT) &&
 						sc_pcsc_event_counter_update(&priv->event_counter, 1, 1,
@@ -461,6 +467,10 @@ static int refresh_attributes(sc_reader_t *reader)
  		}
 
 		sc_pcsc_event_counter_invalidate(&priv->event_counter);
+		if (rv == (LONG)SCARD_E_NO_SERVICE || rv == (LONG)SCARD_E_INVALID_HANDLE) {
+			reader->flags |= SC_READER_TRANSPORT_LOST;
+			reader->flags &= ~SC_READER_CARD_RESET_CONFIRMED;
+		}
 		PCSC_TRACE(reader, "SCardGetStatusChange failed", rv);
 		return pcsc_to_opensc_error(rv);
 	}
@@ -537,6 +547,10 @@ static int refresh_attributes(sc_reader_t *reader)
 						&readers_len, &cstate, &prot, atr, &atr_len);
 				if (rv == (LONG)SCARD_W_REMOVED_CARD || rv == (LONG)SCARD_E_INVALID_VALUE)
 					reader->flags |= SC_READER_CARD_CHANGED;
+				if (rv == (LONG)SCARD_W_RESET_CARD) {
+					reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+					reader->flags &= ~SC_READER_TRANSPORT_LOST;
+				}
 			}
 		} else {
 			reader->flags |= SC_READER_CARD_CHANGED;
@@ -563,8 +577,10 @@ static int pcsc_detect_card_presence(sc_reader_t *reader)
 	// Return 0 if the card is not present
 	if (reader->flags & SC_READER_CARD_PRESENT)
 		LOG_FUNC_RETURN(reader->ctx, (int)reader->flags);
-	else
+	if (((struct pcsc_private_data *)reader->drv_data)->reader_state.dwEventState &
+			SCARD_STATE_EMPTY)
 		LOG_FUNC_RETURN(reader->ctx, 0);
+	LOG_FUNC_RETURN(reader->ctx, SC_ERROR_READER_DETACHED);
 }
 
 static int check_forced_protocol(sc_reader_t *reader, DWORD *protocol)
@@ -714,6 +730,7 @@ static int pcsc_connect(sc_reader_t *reader)
 
 		reader->active_protocol = pcsc_proto_to_opensc(active_proto);
 		priv->pcsc_card = card_handle;
+		priv->locked = 0; /* The replacement handle owns no transaction. */
 
 		initialize_uid(reader);
 
@@ -755,7 +772,8 @@ static int pcsc_disconnect(sc_reader_t * reader)
 			priv->pcsc_card = 0;
 		}
 	}
-	reader->flags &= SC_READER_REMOVED | SC_READER_REMOVAL_CONFIRMED;
+	reader->flags &= SC_READER_REMOVED | SC_READER_REMOVAL_CONFIRMED |
+		SC_READER_CARD_RESET_CONFIRMED | SC_READER_TRANSPORT_LOST;
 	return SC_SUCCESS;
 }
 
@@ -784,6 +802,8 @@ static int pcsc_lock(sc_reader_t *reader)
 			/* This is returned in case of the same reader was re-attached */
 		case SCARD_E_INVALID_HANDLE:
 		case SCARD_E_READER_UNAVAILABLE:
+			reader->flags |= SC_READER_TRANSPORT_LOST;
+			reader->flags &= ~SC_READER_CARD_RESET_CONFIRMED;
 			r = pcsc_connect(reader);
 			LOG_TEST_RET(reader->ctx, r, "Could not connect to card after reattached reader.");
 			/* return failure so that upper layers will be notified and try to lock again */
@@ -792,6 +812,8 @@ static int pcsc_lock(sc_reader_t *reader)
 			r = pcsc_reconnect(reader, SCARD_LEAVE_CARD);
 			LOG_TEST_RET(reader->ctx, r, "Could not reconnect to card after reattached reader.");
 			/* return failure so that upper layers will be notified and try to lock again */
+			reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+			reader->flags &= ~SC_READER_TRANSPORT_LOST;
 			return SC_ERROR_CARD_RESET;
 		case SCARD_S_SUCCESS:
 			priv->locked = 1;
@@ -818,6 +840,11 @@ static int pcsc_unlock(sc_reader_t *reader)
 	rv = priv->gpriv->SCardEndTransaction(priv->pcsc_card, priv->gpriv->transaction_end_action);
 
 	priv->locked = 0;
+	if (rv == SCARD_W_RESET_CARD) {
+		reader->flags |= SC_READER_CARD_RESET_CONFIRMED;
+		reader->flags &= ~SC_READER_TRANSPORT_LOST;
+		return SC_ERROR_CARD_RESET;
+	}
 	if (rv != SCARD_S_SUCCESS) {
 		PCSC_TRACE(reader, "SCardEndTransaction failed", rv);
 		return pcsc_to_opensc_error(rv);
@@ -1514,7 +1541,8 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 
 					reader->flags |= SC_READER_REMOVED;
 #ifdef SCARD_E_NO_READERS_AVAILABLE
-					if (rv == (LONG)SCARD_E_NO_READERS_AVAILABLE)
+					if (rv == (LONG)SCARD_E_NO_READERS_AVAILABLE &&
+							!(reader->flags & SC_READER_TRANSPORT_LOST))
 						reader->flags |= SC_READER_REMOVAL_CONFIRMED;
 #endif
 					gpriv->removed_reader = reader;
@@ -1524,7 +1552,6 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 			if ((rv == (LONG)SCARD_E_NO_SERVICE) || (rv == (LONG)SCARD_E_SERVICE_STOPPED)) {
 				gpriv->SCardReleaseContext(gpriv->pcsc_ctx);
 				gpriv->pcsc_ctx = -1;
-				gpriv->pcsc_wait_ctx = -1;
 				/* reconnecting below may may restart PC/SC service */
 				rv = SCARD_E_INVALID_HANDLE;
 			}
@@ -1536,6 +1563,18 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 				goto out;
 			}
 
+			/* The previous counters and handles no longer describe a live
+			 * resource-manager context. Do not infer a physical removal. */
+			for (i = 0; i < sc_ctx_get_reader_count(ctx); i++) {
+				sc_reader_t *reader = sc_ctx_get_reader(ctx, i);
+				struct pcsc_private_data *priv = reader->drv_data;
+
+				sc_pcsc_event_counter_invalidate(&priv->event_counter);
+				priv->reader_state.szReader = NULL;
+				reader->flags |= SC_READER_TRANSPORT_LOST;
+				reader->flags &= ~(SC_READER_CARD_RESET_CONFIRMED |
+						SC_READER_CARD_GENERATION_CHANGED);
+			}
 			sc_log(ctx, "Establish PC/SC context");
 
 			rv = gpriv->SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &gpriv->pcsc_ctx);
@@ -1596,7 +1635,8 @@ static int pcsc_detect_readers(sc_context_t *ctx)
 					(reader_buf + reader_buf_size) - next_reader_name);
 			reader_buf_size -= (next_reader_name - reader_name);
 		} else {
-			reader->flags |= SC_READER_REMOVAL_CONFIRMED;
+			if (!(reader->flags & SC_READER_TRANSPORT_LOST))
+				reader->flags |= SC_READER_REMOVAL_CONFIRMED;
 			if (!(reader->flags & SC_READER_REMOVED)) {
 				/* existing reader not found */
 				reader->flags |= SC_READER_REMOVED;
@@ -1766,7 +1806,7 @@ static int pcsc_wait_for_event(sc_context_t *ctx, unsigned int event_mask, sc_re
 		if (rv != (LONG)SCARD_E_TIMEOUT) {
 			PCSC_LOG(ctx, "SCardGetStatusChange(1) failed", rv);
 			r = pcsc_to_opensc_error(rv);
-			goto out;
+			goto context_error;
 		}
 	}
 
@@ -1898,9 +1938,17 @@ static int pcsc_wait_for_event(sc_context_t *ctx, unsigned int event_mask, sc_re
 		if (rv != SCARD_S_SUCCESS) {
 			PCSC_LOG(ctx, "SCardGetStatusChange(2) failed", rv);
 			r = pcsc_to_opensc_error(rv);
-			goto out;
+			goto context_error;
 		}
 	}
+context_error:
+#ifndef _WIN32
+	if (rv == (LONG)SCARD_E_NO_SERVICE || rv == (LONG)SCARD_E_SERVICE_STOPPED ||
+			rv == (LONG)SCARD_E_INVALID_HANDLE) {
+		gpriv->SCardReleaseContext(gpriv->pcsc_wait_ctx);
+		gpriv->pcsc_wait_ctx = -1;
+	}
+#endif
 out:
 	/* in case of an error re-detect all readers */
 	if (r < 0 && r != SC_ERROR_EVENT_TIMEOUT)

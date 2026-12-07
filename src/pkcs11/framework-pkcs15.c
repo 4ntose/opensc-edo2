@@ -1110,10 +1110,21 @@ pkcs15_add_object(struct sc_pkcs11_slot *slot, struct pkcs15_any_object *obj,
 	if (list_contains(&slot->objects, obj))
 		return;
 
+	if (pkcs11_edo2_slot(slot)) {
+		if (obj->p15_object && (obj->p15_object->flags & SC_PKCS15_CO_FLAG_PRIVATE)) {
+			obj->base.flags |= SC_PKCS11_OBJECT_EDO2_PRIVATE;
+			handle = CK_INVALID_HANDLE;
+		} else {
+			handle = (obj->base.flags & SC_PKCS11_OBJECT_SEEN) ?
+				obj->base.handle : pkcs11_edo2_next_object_handle();
+			if (handle == CK_INVALID_HANDLE)
+				return;
+		}
+	}
+	if (list_append(&slot->objects, obj) < 0)
+		return;
 	if (pHandle != NULL)
 		*pHandle = handle;
-
-	list_append(&slot->objects, obj);
 	sc_log(context, "Slot:%lX Setting object handle of 0x%lx to 0x%lx",
 		   slot->id, obj->base.handle, handle);
 	obj->base.handle = handle;
@@ -2421,22 +2432,20 @@ pkcs15_post_detect(struct sc_pkcs11_card *p11card)
 		return CKR_OK;
 	rc = sc_edo2_auto_pace_from_config_after_app(p11card->card, emrtd_app,
 			&configured);
-	sc_pkcs11_edo2_pace_try_complete(bootstrap_slot->reader, configured, rc);
-	if (!configured)
-		return CKR_OK;
-	if (rc != SC_SUCCESS) {
-		sc_debug(context, SC_LOG_DEBUG_NORMAL,
-			"eDO2 configured PACE failed safely: rc=%d", rc);
+	if (!configured || rc != SC_SUCCESS) {
+		sc_pkcs11_edo2_pace_try_complete(bootstrap_slot->reader, configured, rc);
 		return CKR_OK;
 	}
 	can_info = can_object->data;
 	rv = pkcs15_post_verify_discovery(bootstrap_slot, fw_data,
 			fw_data->p15_card, can_info);
-	if (rv != CKR_OK) {
-		sc_debug(context, SC_LOG_DEBUG_NORMAL,
-			"eDO2 configured PACE discovery failed safely: rv=0x%lx", rv);
-		return CKR_OK;
+	if (rv != CKR_OK || !sc_edo2_pace_is_established(p11card->card)) {
+		sc_edo2_end_pace(p11card->card);
+		sc_pkcs11_edo2_pace_try_complete(bootstrap_slot->reader, 1, SC_ERROR_INVALID_DATA);
+		return rv == CKR_OK ? CKR_DEVICE_ERROR : rv;
 	}
+	p11card->edo2_published_generation = sc_edo2_pace_generation(p11card->card);
+	sc_pkcs11_edo2_pace_try_complete(bootstrap_slot->reader, 1, SC_SUCCESS);
 	/* The PIN1 token is public but unauthenticated: only its PACE generation
 	 * is recorded. C_Login(CKU_USER) remains the sole PIN1 authorization path. */
 	pkcs15_edo2_hide_bootstrap_can_slot(bootstrap_slot);
@@ -2611,6 +2620,29 @@ pkcs15_release_token(struct sc_pkcs11_card *p11card, void *fw_token)
 }
 
 
+/* A login transaction is owned by a logical slot, not by every open
+ * session or the entire PKCS#15 application. Other roles may still own one. */
+static void pkcs15_release_edo2_login_lock(struct sc_pkcs11_slot *slot)
+{
+	struct pkcs15_fw_data *fw_data;
+	struct sc_card *card;
+	int r;
+
+	if (!slot->edo2_login_lock)
+		return;
+	slot->edo2_login_lock = 0;
+	fw_data = slot->p11card->fws_data[slot->fw_data_idx];
+	if (!fw_data || !fw_data->locked)
+		return;
+	card = fw_data->p15_card->card;
+	fw_data->locked--;
+	r = sc_unlock(card);
+	if (r != SC_SUCCESS) {
+		sc_log(card->ctx, "eDO2 login transaction release failed: %d", r);
+		sc_edo2_end_pace(card);
+	}
+}
+
 static CK_RV
 pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 		CK_CHAR_PTR pPin, CK_ULONG ulPinLen)
@@ -2737,8 +2769,12 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 	 * before the crypto operation that requires the assertion
 	 */
 	if (userType != CKU_CONTEXT_SPECIFIC) {
-		if (sc_pkcs11_conf.lock_login && (rc = lock_card(fw_data)) < 0)   {
-			return sc_to_cryptoki_error(rc, "C_Login");
+		if (sc_pkcs11_conf.lock_login && !slot->edo2_login_lock) {
+			rc = lock_card(fw_data);
+			if (rc < 0)
+				return sc_to_cryptoki_error(rc, "C_Login");
+			if (pkcs11_edo2_slot(slot))
+				slot->edo2_login_lock = 1;
 		}
 	}
 
@@ -4556,7 +4592,8 @@ struct sc_pkcs11_framework_ops framework_pkcs15 = {
 	NULL,
 #endif
 	pkcs15_get_random,
-	pkcs15_post_detect
+	pkcs15_post_detect,
+	pkcs15_release_edo2_login_lock
 };
 
 

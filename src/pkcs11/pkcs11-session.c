@@ -32,12 +32,40 @@
  * allocator reuses their address. Allocation is under the PKCS#11 lock. */
 static CK_SESSION_HANDLE next_session_handle = 1;
 
+/* Keep the reader's notification latched for the next enumeration. */
+static void retire_edo2_card_sessions(struct sc_pkcs11_slot *slot)
+{
+	struct sc_pkcs11_card *card = slot->p11card;
+
+	sc_edo2_end_pace(card->card);
+	pkcs11_edo2_invalidate_card(slot, &sessions);
+	for (size_t i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *other = list_get_at(&virtual_slots, i);
+
+		if (other != slot && other->p11card == card)
+			sc_pkcs11_close_all_sessions(other->id);
+	}
+	sc_pkcs11_close_all_sessions(slot->id);
+}
+
 CK_RV get_session(CK_SESSION_HANDLE hSession, struct sc_pkcs11_session **session)
 {
 	*session = list_seek(&sessions, &hSession);
 	if (!*session)
 		return CKR_SESSION_HANDLE_INVALID;
-	pkcs11_edo2_sync((*session)->slot, &sessions);
+	{
+		struct sc_pkcs11_slot *slot = (*session)->slot;
+
+		if (pkcs11_edo2_slot(slot) && slot->reader &&
+				(slot->reader->flags & (SC_READER_CARD_RESET_CONFIRMED |
+				SC_READER_TRANSPORT_LOST | SC_READER_CARD_GENERATION_CHANGED |
+				SC_READER_REMOVAL_CONFIRMED | SC_READER_REMOVED))) {
+			retire_edo2_card_sessions(slot);
+			*session = NULL;
+			return CKR_SESSION_HANDLE_INVALID;
+		}
+		pkcs11_edo2_sync(slot, &sessions);
+	}
 	return CKR_OK;
 }
 
@@ -50,6 +78,9 @@ CK_RV C_OpenSession(CK_SLOT_ID slotID,	/* the slot's ID */
 	CK_RV rv;
 	struct sc_pkcs11_slot *slot;
 	struct sc_pkcs11_session *session;
+
+	if (!phSession)
+		return CKR_ARGUMENTS_BAD;
 
 	if (!(flags & CKF_SERIAL_SESSION))
 		return CKR_SESSION_PARALLEL_NOT_SUPPORTED;
@@ -84,14 +115,19 @@ CK_RV C_OpenSession(CK_SLOT_ID slotID,	/* the slot's ID */
 		rv = CKR_HOST_MEMORY;
 		goto out;
 	}
-	session->handle = next_session_handle++;
+	session->handle = next_session_handle;
 
 	session->slot = slot;
 	session->notify_callback = Notify;
 	session->notify_data = pApplication;
 	session->flags = flags;
+	if (list_append(&sessions, session) < 0) {
+		free(session);
+		rv = CKR_HOST_MEMORY;
+		goto out;
+	}
+	next_session_handle++;
 	slot->nsessions++;
-	list_append(&sessions, session);
 	*phSession = session->handle;
 	sc_log(context, "C_OpenSession handle: 0x%lx", session->handle);
 
@@ -292,29 +328,17 @@ CK_RV C_GetSessionInfo(CK_SESSION_HANDLE hSession,	/* the session's handle */
 	if (card_status <= 0 || !(card_status & SC_READER_CARD_PRESENT) ||
 			(card_status & SC_READER_CARD_CHANGED) ||
 			(pkcs11_edo2_slot(slot) && (card_status & (SC_READER_CARD_GENERATION_CHANGED |
-				SC_READER_REMOVAL_CONFIRMED)))) {
-		if (pkcs11_edo2_slot(slot) && slot->p11card) {
-			struct sc_pkcs11_card *card = slot->p11card;
-			size_t i;
-
-			/* Enumeration may only see the card after reinsertion. Record
-			 * absence observed here before retiring the old sessions. */
+				SC_READER_REMOVAL_CONFIRMED | SC_READER_CARD_RESET_CONFIRMED |
+				SC_READER_TRANSPORT_LOST)))) {
+		if (pkcs11_edo2_slot(slot)) {
+			/* Record the edge even if enumeration only sees reinsertion. */
 			if (card_status == 0)
-				sc_pkcs11_edo2_pace_confirm_absence(card->reader);
-
-			/* Presence loss concerns the physical card, not the queried PIN role. */
-			sc_edo2_end_pace(card->card);
-			pkcs11_edo2_invalidate_card(slot, &sessions);
-			for (i = 0; i < list_size(&virtual_slots); i++) {
-				struct sc_pkcs11_slot *other = list_get_at(&virtual_slots, i);
-
-				if (other && other != slot && other->p11card == card)
-					sc_pkcs11_close_all_sessions(other->id);
-			}
+				sc_pkcs11_edo2_pace_confirm_absence(slot->p11card->reader);
+			retire_edo2_card_sessions(slot);
 		} else {
 			slot->login_user = -1;
+			sc_pkcs11_close_all_sessions(slot->id);
 		}
-		sc_pkcs11_close_all_sessions(slot->id);
 		rv = CKR_SESSION_HANDLE_INVALID;
 		goto out;
 	}
@@ -357,6 +381,25 @@ CK_RV C_SetOperationState(CK_SESSION_HANDLE hSession,	/* the session's handle */
 			  CK_OBJECT_HANDLE hAuthenticationKey)
 {				/* handle of sign/verify key */
 	return CKR_FUNCTION_NOT_SUPPORTED;
+}
+
+static CK_RV edo2_record_login(struct sc_pkcs11_slot *slot)
+{
+	CK_RV rv = pkcs11_edo2_record_login(slot);
+
+	if (rv != CKR_OK)
+		return rv;
+	for (size_t i = 0; i < list_size(&slot->objects); i++) {
+		struct sc_pkcs11_object *object = list_get_at(&slot->objects, i);
+
+		if (!(object->flags & SC_PKCS11_OBJECT_EDO2_PRIVATE))
+			continue;
+		object->handle = pkcs11_edo2_next_object_handle();
+		if (object->handle == CK_INVALID_HANDLE)
+			return CKR_HOST_MEMORY;
+	}
+	slot->p11card->edo2_published_generation = slot->edo2_pace_generation;
+	return CKR_OK;
 }
 
 CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
@@ -437,7 +480,7 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 			sc_log(context, "fLogin() rv %li", rv);
 		}
 		if (rv == CKR_OK) {
-			rv = pkcs11_edo2_slot(slot) ? pkcs11_edo2_record_login(slot) :
+			rv = pkcs11_edo2_slot(slot) ? edo2_record_login(slot) :
 				push_login_state(slot, userType, pPin, ulPinLen);
 			if (pkcs11_edo2_slot(slot))
 				pkcs11_edo2_safe_diagnostic("record-login-state", (long)rv, 0, 0);

@@ -118,7 +118,8 @@ void sc_pkcs11_edo2_pace_try_complete(sc_reader_t *reader,
 {
 	enum sc_pkcs11_edo2_pace_state state;
 	unsigned int i;
-	if (!reader)
+	if (!reader || reader_auto_pace_state(reader) !=
+			SC_PKCS11_EDO2_PACE_IN_PROGRESS)
 		return;
 	state = configured ? (result == SC_SUCCESS ?
 			SC_PKCS11_EDO2_PACE_SUCCEEDED : SC_PKCS11_EDO2_PACE_FAILED) :
@@ -323,6 +324,17 @@ CK_RV card_removed(sc_reader_t * reader)
 }
 
 
+static int reader_has_edo2_card(const sc_reader_t *reader)
+{
+	for (size_t i = 0; i < list_size(&virtual_slots); i++) {
+		struct sc_pkcs11_slot *slot = list_get_at(&virtual_slots, i);
+
+		if (slot->reader == reader && pkcs11_edo2_slot(slot))
+			return 1;
+	}
+	return 0;
+}
+
 CK_RV card_detect(sc_reader_t *reader)
 {
 	struct sc_pkcs11_card *p11card = NULL;
@@ -345,6 +357,8 @@ again:
 		sc_debug(context, SC_LOG_DEBUG_NORMAL,
 			"eDO2 lifecycle: detect result=error rc=%d auto_pace=%s",
 			rc, edo2_pace_state_name(reader_auto_pace_state(reader)));
+		if (reader_has_edo2_card(reader))
+			card_removed(reader);
 		return sc_to_cryptoki_error(rc, NULL);
 	}
 	sc_debug(context, SC_LOG_DEBUG_NORMAL,
@@ -358,7 +372,9 @@ again:
 		/* Only an observed absence permits a fresh attempt after successful
 		 * PACE. A failed attempt remains consumed across reinsertion. */
 		sc_pkcs11_edo2_pace_confirm_absence(reader);
-		reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED);
+		reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED |
+				SC_READER_REMOVAL_CONFIRMED | SC_READER_CARD_RESET_CONFIRMED |
+				SC_READER_TRANSPORT_LOST);
 		sc_debug(context, SC_LOG_DEBUG_NORMAL,
 			"eDO2 lifecycle: detect confirmed-absence auto_pace=%s",
 			edo2_pace_state_name(reader_auto_pace_state(reader)));
@@ -366,19 +382,19 @@ again:
 		return CKR_TOKEN_NOT_PRESENT;
 	}
 
-	/* If the card was changed, disconnect the current one */
+	/* Consume a transport notification before rebuilding the card. Only
+	 * positive reset or physical-generation evidence can rearm SUCCEEDED. */
+	rc |= reader->flags & (SC_READER_CARD_RESET_CONFIRMED | SC_READER_TRANSPORT_LOST);
 	if (rc & (SC_READER_CARD_CHANGED | SC_READER_CARD_GENERATION_CHANGED |
-			SC_READER_REMOVAL_CONFIRMED)) {
-		sc_log(context, "%s: Card changed", reader->name);
-		if ((rc & (SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED)) &&
-				(rc & SC_READER_CARD_PRESENT)) {
+			SC_READER_REMOVAL_CONFIRMED | SC_READER_CARD_RESET_CONFIRMED |
+			SC_READER_TRANSPORT_LOST)) {
+		if ((rc & (SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED)) ||
+				((rc & SC_READER_CARD_RESET_CONFIRMED) &&
+				 !(rc & SC_READER_TRANSPORT_LOST)))
 			sc_pkcs11_edo2_pace_confirm_generation(reader);
-			/* Consume a latched PC/SC event exactly once. */
-			reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED | SC_READER_REMOVAL_CONFIRMED);
-			sc_debug(context, SC_LOG_DEBUG_NORMAL,
-				"eDO2 lifecycle: generation event consumed; auto_pace=%s",
-				edo2_pace_state_name(reader_auto_pace_state(reader)));
-		}
+		reader->flags &= ~(SC_READER_CARD_GENERATION_CHANGED |
+				SC_READER_REMOVAL_CONFIRMED | SC_READER_CARD_RESET_CONFIRMED |
+				SC_READER_TRANSPORT_LOST);
 		sc_debug(context, SC_LOG_DEBUG_NORMAL,
 			"eDO2 lifecycle: changed sample generation=%u auto_pace=%s",
 			!!(rc & SC_READER_CARD_GENERATION_CHANGED),
@@ -399,6 +415,15 @@ again:
 			p11card = slot->p11card;
 			break;
 		}
+	}
+
+	/* A previously published channel lost SM without a confirmed reset.
+	 * Withdraw the stale token and require fresh bootstrap discovery;
+	 * the reader's PACE attempt policy deliberately stays unchanged. */
+	if (p11card && p11card->edo2_published_generation &&
+			p11card->edo2_published_generation != sc_edo2_pace_generation(p11card->card)) {
+		card_removed(reader);
+		p11card = NULL;
 	}
 
 	/* Detect the card if it's not known already */
@@ -530,6 +555,11 @@ again:
 			if (rv != CKR_OK) {
 				sc_log(context, "%s: post-detect hook failed 0x%lX",
 				       reader->name, rv);
+				if (p11card->card->type == SC_CARD_TYPE_EDO2 &&
+						!free_p11card) {
+					card_removed(reader);
+					return rv;
+				}
 				goto fail;
 			}
 		}
@@ -636,7 +666,11 @@ CK_RV slot_get_token(CK_SLOT_ID id, struct sc_pkcs11_slot ** slot)
 	if (rv != CKR_OK)
 		return rv;
 
-	if (!((*slot)->slot_info.flags & CKF_TOKEN_PRESENT)) {
+	if (!((*slot)->slot_info.flags & CKF_TOKEN_PRESENT) ||
+			(pkcs11_edo2_slot(*slot) && (*slot)->reader &&
+			 ((*slot)->reader->flags & (SC_READER_CARD_RESET_CONFIRMED |
+			  SC_READER_TRANSPORT_LOST | SC_READER_CARD_GENERATION_CHANGED |
+			  SC_READER_REMOVAL_CONFIRMED | SC_READER_REMOVED)))) {
 		if ((*slot)->reader == NULL)
 			return CKR_TOKEN_NOT_PRESENT;
 		sc_log(context, "Slot(id=0x%lX): get token: now detect card", id);
@@ -669,8 +703,9 @@ CK_RV slot_token_removed(CK_SLOT_ID id)
 	token_was_present = (slot->slot_info.flags & CKF_TOKEN_PRESENT);
 	edo2_auto_pace_state = slot->edo2_auto_pace_state;
 
-	/* Terminate active sessions */
+	/* Terminate active sessions and release any unpublished login lock. */
 	sc_pkcs11_close_all_sessions(id);
+	pkcs11_edo2_release_login_lock(slot);
 
 	while ((object = list_fetch(&slot->objects))) {
 		if (object->ops->release)

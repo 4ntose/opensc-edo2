@@ -56,7 +56,11 @@ list_t virtual_slots;
 #if !defined(_WIN32)
 pid_t initialized_pid = (pid_t)-1;
 #endif
-static int in_finalize = 0;
+/* Protected by the initialization mutex. The blocking slot waiter retains
+ * the context until it has released its backend reader-state buffer. */
+static int in_finalize;
+static int slot_wait_active;
+static CK_RV finalize_locked(void);
 extern CK_FUNCTION_LIST pkcs11_function_list;
 extern CK_FUNCTION_LIST_3_0 pkcs11_function_list_3_0;
 extern CK_FUNCTION_LIST_3_2 pkcs11_function_list_3_2;
@@ -70,6 +74,9 @@ int nesting = 0;
 static pthread_mutex_t c_initialize_m = PTHREAD_MUTEX_INITIALIZER;
 #define C_INITIALIZE_M_LOCK  pthread_mutex_lock(&c_initialize_m);
 #define C_INITIALIZE_M_UNLOCK pthread_mutex_unlock(&c_initialize_m);
+static pthread_cond_t slot_wait_done = PTHREAD_COND_INITIALIZER;
+#define SLOT_WAIT_DRAIN() pthread_cond_wait(&slot_wait_done, &c_initialize_m)
+#define SLOT_WAIT_FINISH() pthread_cond_signal(&slot_wait_done)
 
 CK_RV mutex_create(void **mutex)
 {
@@ -114,6 +121,9 @@ static CK_C_INITIALIZE_ARGS _def_locks = {
 CRITICAL_SECTION c_initialize_cs = {0};
 #define C_INITIALIZE_M_LOCK EnterCriticalSection(&c_initialize_cs);
 #define C_INITIALIZE_M_UNLOCK LeaveCriticalSection(&c_initialize_cs);
+static CONDITION_VARIABLE slot_wait_done = CONDITION_VARIABLE_INIT;
+#define SLOT_WAIT_DRAIN() SleepConditionVariableCS(&slot_wait_done, &c_initialize_cs, INFINITE)
+#define SLOT_WAIT_FINISH() WakeConditionVariable(&slot_wait_done)
 
 CK_RV mutex_create(void **mutex)
 {
@@ -157,6 +167,7 @@ static CK_C_INITIALIZE_ARGS _def_locks = {
 #else /* PKCS11_THREAD_LOCKING */
 #define C_INITIALIZE_M_LOCK
 #define C_INITIALIZE_M_UNLOCK
+#define SLOT_WAIT_FINISH() ((void)0)
 
 #endif /* PKCS11_THREAD_LOCKING */
 
@@ -306,10 +317,12 @@ CK_RV C_Initialize(CK_VOID_PTR pInitArgs)
 			context->flags |= SC_CTX_FLAG_TERMINATE;
 			sc_pkcs11_unlock();
 		}
-		C_Finalize(NULL_PTR);
+		/* No other thread survives fork in this process. */
+		slot_wait_active = 0;
+		in_finalize = 0;
+		finalize_locked();
 	}
 	initialized_pid = current_pid;
-	in_finalize = 0;
 	C_INITIALIZE_M_UNLOCK
 #endif
 
@@ -327,8 +340,8 @@ CK_RV C_Initialize(CK_VOID_PTR pInitArgs)
 	/* protect from multiple threads tryng to setup locking */
 	C_INITIALIZE_M_LOCK
 
-	if (context != NULL) {
-		if (CKR_OK == sc_pkcs11_lock()) {
+	if (in_finalize || context != NULL) {
+		if (!in_finalize && CKR_OK == sc_pkcs11_lock()) {
 			sc_log(context, "C_Initialize(): Cryptoki already initialized\n");
 			sc_pkcs11_unlock();
 		}
@@ -394,29 +407,44 @@ out:
 
 CK_RV C_Finalize(CK_VOID_PTR pReserved)
 {
+	CK_RV rv;
+
+	if (pReserved != NULL_PTR)
+		return CKR_ARGUMENTS_BAD;
+	C_INITIALIZE_M_LOCK
+	rv = finalize_locked();
+	C_INITIALIZE_M_UNLOCK
+	return rv;
+}
+
+/* Requires the initialization mutex. Drain the waiter before taking the
+ * module lock so the two locks always have the same acquisition order. */
+static CK_RV finalize_locked(void)
+{
 	int i;
 	void *p;
 	sc_pkcs11_slot_t *slot;
 	CK_RV rv;
 
-	if (pReserved != NULL_PTR)
-		return CKR_ARGUMENTS_BAD;
+	if (!context || in_finalize)
+		return CKR_CRYPTOKI_NOT_INITIALIZED;
+
+	in_finalize = 1;
+#ifdef SLOT_WAIT_DRAIN
+	while (slot_wait_active)
+		SLOT_WAIT_DRAIN();
+#endif
+	rv = sc_pkcs11_lock();
+	if (rv != CKR_OK) {
+		in_finalize = 0;
+		return rv;
+	}
 
 #if !defined(_WIN32)
 	sc_notify_close();
 #endif
-
-	if (context == NULL)
-		return CKR_CRYPTOKI_NOT_INITIALIZED;
-
-	rv = sc_pkcs11_lock();
-	if (rv != CKR_OK)
-		return rv;
-
 	sc_log(context, "C_Finalize()");
 
-	/* cancel pending calls */
-	in_finalize = 1;
 	sc_cancel(context);
 	/* remove all cards from readers */
 	for (i=0; i < (int)sc_ctx_get_reader_count(context); i++)
@@ -438,6 +466,7 @@ CK_RV C_Finalize(CK_VOID_PTR pReserved)
 
 	/* Release and destroy the mutex */
 	sc_pkcs11_free_lock();
+	in_finalize = 0;
 
 	return rv;
 }
@@ -804,83 +833,71 @@ out:
 	return rv;
 }
 
-CK_RV C_WaitForSlotEvent(CK_FLAGS flags,   /* blocking/nonblocking flag */
-			 CK_SLOT_ID_PTR pSlot,  /* location that receives the slot ID */
-			 CK_VOID_PTR pReserved) /* reserved.  Should be NULL_PTR */
+CK_RV C_WaitForSlotEvent(CK_FLAGS flags, CK_SLOT_ID_PTR pSlot, CK_VOID_PTR pReserved)
 {
-	sc_reader_t *found;
-	unsigned int mask, events;
-	void *reader_states = NULL;
+	const unsigned int mask = SC_EVENT_CARD_EVENTS | SC_EVENT_READER_EVENTS;
+	const int blocking = !(flags & CKF_DONT_BLOCK);
 	CK_SLOT_ID slot_id;
 	CK_RV rv;
-	int r;
 
 	if (pReserved != NULL_PTR)
-		return  CKR_ARGUMENTS_BAD;
-
-	sc_log(context, "C_WaitForSlotEvent(block=%d)", !(flags & CKF_DONT_BLOCK));
+		return CKR_ARGUMENTS_BAD;
 #ifndef PCSCLITE_GOOD
-	/* Not all pcsc-lite versions implement consistently used functions as they are */
-	if (!(flags & CKF_DONT_BLOCK))
+	if (blocking)
 		return CKR_FUNCTION_NOT_SUPPORTED;
-#endif /* PCSCLITE_GOOD */
+#endif
+	C_INITIALIZE_M_LOCK
+	if (in_finalize) {
+		rv = CKR_CRYPTOKI_NOT_INITIALIZED;
+		goto done;
+	}
+	if (blocking && slot_wait_active) {
+		rv = CKR_FUNCTION_FAILED;
+		goto done;
+	}
 	rv = sc_pkcs11_lock();
 	if (rv != CKR_OK)
-		return rv;
-
-	mask = SC_EVENT_CARD_EVENTS | SC_EVENT_READER_EVENTS;
-	/* Detect and add new slots for added readers v2.20 */
+		goto done;
 
 	rv = slot_find_changed(&slot_id, mask);
-	sc_debug(context, SC_LOG_DEBUG_NORMAL,
-		"PKCS#11 slot-event lifecycle: initial slot rescan rv=0x%lx",
-		rv);
-	if ((rv == CKR_OK) || (flags & CKF_DONT_BLOCK))
-		goto out;
+	while (rv == CKR_NO_EVENT && blocking) {
+		sc_context_t *wait_context = context;
+		sc_reader_t *found = NULL;
+		unsigned int events = 0;
+		void *reader_states = NULL;
+		int r;
 
-again:
-	sc_log(context, "C_WaitForSlotEvent() reader_states:%p", reader_states);
-	found = NULL;
-	events = 0;
-	sc_pkcs11_unlock();
-	r = sc_wait_for_event(context, mask, &found, &events, -1, &reader_states);
-	/* Was C_Finalize called ? */
-	if (in_finalize == 1)
-		return CKR_CRYPTOKI_NOT_INITIALIZED;
+		slot_wait_active = 1;
+		sc_pkcs11_unlock();
+		C_INITIALIZE_M_UNLOCK
+		/* A finite wait closes the race where cancellation happens before
+		 * the backend starts waiting. Keep the public call blocking. */
+		r = sc_wait_for_event(wait_context, mask, &found, &events, 250, &reader_states);
+		if (reader_states)
+			sc_wait_for_event(wait_context, 0, NULL, NULL, 0, &reader_states);
+		C_INITIALIZE_M_LOCK
+		slot_wait_active = 0;
+		SLOT_WAIT_FINISH();
+		if (in_finalize) {
+			rv = CKR_CRYPTOKI_NOT_INITIALIZED;
+			goto done;
+		}
 
-	if ((rv = sc_pkcs11_lock()) != CKR_OK)
-		return rv;
-	sc_debug(context, SC_LOG_DEBUG_NORMAL,
-		"PKCS#11 slot-event lifecycle: wait rc=%d events=0x%x reader_found=%u; rescanning current reader state",
-		r, events, found != NULL);
-
-	if (r != SC_SUCCESS) {
-		sc_log(context, "sc_wait_for_event() returned %d\n",  r);
-		rv = sc_to_cryptoki_error(r, "C_WaitForSlotEvent");
-		goto out;
+		rv = sc_pkcs11_lock();
+		if (rv != CKR_OK)
+			goto done;
+		if (r == SC_SUCCESS)
+			rv = slot_find_changed(&slot_id, mask);
+		else if (r == SC_ERROR_EVENT_TIMEOUT)
+			rv = CKR_NO_EVENT;
+		else
+			rv = sc_to_cryptoki_error(r, "C_WaitForSlotEvent");
 	}
-
-	/* If no changed slot was found (maybe an unsupported card
-	 * was inserted/removed) then go waiting again */
-	rv = slot_find_changed(&slot_id, mask);
-	sc_debug(context, SC_LOG_DEBUG_NORMAL,
-		"PKCS#11 slot-event lifecycle: post-event slot rescan rv=0x%lx",
-		rv);
-	if (rv != CKR_OK)
-		goto again;
-
-out:
-	if (pSlot)
+	if (rv == CKR_OK && pSlot)
 		*pSlot = slot_id;
-
-	/* Free allocated readers states holder */
-	if (reader_states)   {
-		sc_log(context, "free reader states");
-		sc_wait_for_event(context, 0, NULL, NULL, -1, &reader_states);
-	}
-
-	SC_LOG_RV("C_WaitForSlotEvent() = %s", rv);
 	sc_pkcs11_unlock();
+done:
+	C_INITIALIZE_M_UNLOCK
 	return rv;
 }
 

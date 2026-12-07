@@ -802,6 +802,11 @@ static int edo2_card_reader_lock_obtained(sc_card_t *card, int was_reset)
 	if (was_reset <= 0)
 		return SC_SUCCESS;
 
+	if (card->reader && !(card->reader->flags & SC_READER_CARD_RESET_CONFIRMED)) {
+		/* Reattaching a PC/SC handle is not proof of an on-card reset. */
+		sc_edo2_end_pace(card);
+		return SC_SUCCESS;
+	}
 	edo2_clear_pace_state(card);
 
 	/* Discard software SM keys and state after the reader reported a reset. */
@@ -1405,6 +1410,9 @@ can_login:
 				"new-pace-generation");
 		drv_data->pace_reader = card->reader;
 		drv_data->pace_established = 1;
+		/* This channel supersedes notifications observed before PACE. */
+		card->reader->flags &= ~(SC_READER_CARD_RESET_CONFIRMED |
+				SC_READER_TRANSPORT_LOST);
 		drv_data->pace_reader_managed = reader_pace;
 		if (reader_pace) {
 			card->sm_ctx.sm_flags &= ~(SC_SM_FLAGS_FAIL_CLOSED

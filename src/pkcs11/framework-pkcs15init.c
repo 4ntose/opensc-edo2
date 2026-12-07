@@ -192,7 +192,8 @@ struct sc_pkcs11_framework_ops framework_pkcs15init = {
 	NULL, /* create_object */
 	NULL, /* gen_keypair */
 	NULL, /* get_random */
-	NULL  /* post_detect */
+	NULL, /* post_detect */
+	NULL  /* release_login_lock */
 };
 
 #else /* ifdef USE_PKCS15_INIT */
@@ -210,7 +211,8 @@ struct sc_pkcs11_framework_ops framework_pkcs15init = {
 	NULL,	/* create_object */
 	NULL,	/* gen_keypair */
 	NULL,	/* get_random */
-	NULL	/* post_detect */
+	NULL,	/* post_detect */
+	NULL	/* release_login_lock */
 };
 
 #endif
