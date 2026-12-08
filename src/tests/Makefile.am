@@ -100,6 +100,7 @@ edo2_pkcs11_lifecycle_SOURCES = edo2-pkcs11-lifecycle.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-object.c \
 	$(top_srcdir)/src/pkcs11/misc.c \
 	$(top_srcdir)/src/pkcs11/mechanism.c \
+	$(top_srcdir)/src/pkcs11/openssl.c \
 	$(top_srcdir)/src/pkcs11/debug.c \
 	$(top_srcdir)/src/pkcs11/pkcs11-display.c
 edo2_pkcs11_lifecycle_LDADD = $(OPTIONAL_OPENSSL_LIBS)

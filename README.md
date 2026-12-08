@@ -97,3 +97,6 @@ The project builds on OpenSC and retains its upstream history, licenses and copy
 Project maintainer: Marcin Antos ([@4ntose](https://github.com/4ntose)). Thanks to the OpenSC contributors, including Piotr Majkrzak and Juha Yrjölä for the eDO and ISO7816 driver foundations.
 
 Upstream: https://github.com/OpenSC/OpenSC
+
+PIN2 in v0.3.1 requires explicit authentication for each signing operation.
+See the [v0.3.1 release notes](RELEASE-NOTES-0.3.1.md) for client compatibility.

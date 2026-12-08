@@ -2778,7 +2778,7 @@ pkcs15_login(struct sc_pkcs11_slot *slot, CK_USER_TYPE userType,
 		}
 	}
 
-	if (userType  == CKU_CONTEXT_SPECIFIC) {
+	if (userType == CKU_CONTEXT_SPECIFIC && !pkcs11_edo2_slot(slot)) {
 		int auth_meth_saved = pin_info->auth_method;
 
 		sc_log(context, "Setting SC_AC_CONTEXT_SPECIFIC");
@@ -5041,7 +5041,10 @@ pkcs15_prkey_get_attribute(struct sc_pkcs11_session *session,
 		break;
 	case CKA_ALWAYS_AUTHENTICATE:
 		check_attribute_buffer(attr, sizeof(CK_BBOOL));
-		if (fw_data->p15_card->opts.pin_cache_ignore_user_consent) {
+		if (pkcs11_edo2_slot(session->slot) &&
+				session->slot->edo2_role == PKCS11_EDO2_ROLE_PIN2) {
+			*(CK_BBOOL *)attr->pValue = CK_TRUE;
+		} else if (fw_data->p15_card->opts.pin_cache_ignore_user_consent) {
 			*(CK_BBOOL*)attr->pValue = CK_FALSE;
 		} else {
 			*(CK_BBOOL*)attr->pValue = prkey->prv_p15obj->user_consent >= 1 ? CK_TRUE : CK_FALSE;

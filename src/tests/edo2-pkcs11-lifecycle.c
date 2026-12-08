@@ -29,6 +29,7 @@ static int next_pin1_error;
 static int next_pin2_error;
 static bool select_before_pin2;
 static unsigned int sign_dispatches;
+static bool sign_success;
 static bool locked;
 static bool enforce_pin_slot_lengths;
 static int card_status = SC_READER_CARD_PRESENT;
@@ -143,7 +144,7 @@ int slot_get_logged_in_state(struct sc_pkcs11_slot *candidate)
 static CK_RV transport_login(struct sc_pkcs11_slot *candidate, CK_USER_TYPE user,
 		CK_CHAR_PTR input, CK_ULONG length)
 {
-	assert(user == CKU_USER);
+	assert(user == CKU_USER || (user == CKU_CONTEXT_SPECIFIC && candidate == &pin2_slot));
 	/* NSS-style token enumeration may authenticate more than one logical
 	 * token. Mirror the production token length constraints before counting a
 	 * mock VERIFY dispatch, so a wrong-role credential cannot reach transport. */
@@ -240,6 +241,7 @@ static CK_RV test_key_attribute(struct sc_pkcs11_session *session, void *ptr,
 	CK_BBOOL can_sign = CK_TRUE;
 	CK_BBOOL is_private = CK_TRUE;
 	CK_KEY_TYPE key_type = CKK_EC;
+	CK_ULONG modulus_bits = 384;
 	CK_OBJECT_CLASS object_class = CKO_PRIVATE_KEY;
 	const void *value;
 	size_t value_len;
@@ -254,6 +256,10 @@ static CK_RV test_key_attribute(struct sc_pkcs11_session *session, void *ptr,
 	case CKA_SIGN:
 		value = &can_sign;
 		value_len = sizeof(can_sign);
+		break;
+	case CKA_MODULUS_BITS:
+		value = &modulus_bits;
+		value_len = sizeof(modulus_bits);
 		break;
 	case CKA_KEY_TYPE:
 		value = &key_type;
@@ -285,7 +291,12 @@ static CK_RV test_key_sign(struct sc_pkcs11_session *session, void *ptr,
 	(void)signature;
 	(void)signature_len;
 	sign_dispatches++;
-	return CKR_FUNCTION_FAILED;
+	if (!sign_success)
+		return CKR_FUNCTION_FAILED;
+	assert(signature != NULL && *signature_len >= 96);
+	memset(signature, 0x11, 96);
+	*signature_len = 96;
+	return CKR_OK;
 }
 
 static int session_seeker(const void *element, const void *key)
@@ -821,6 +832,85 @@ int main(int argc, char **argv)
 		assert(C_GetSessionInfo(sibling, &info) == CKR_SESSION_HANDLE_INVALID);
 		assert(reader.flags == SC_READER_TRANSPORT_LOST);
 		pin1_slot.reader = pin2_slot.reader = NULL;
+	}
+	/* PIN2 authorization is tied to one initialized operation. A missing
+	 * grant does not alter ordinary token state or reach the signer. */
+	{
+		CK_SESSION_HANDLE can_session, primary, sibling;
+		CK_MECHANISM_INFO caps = { 384, 384, CKF_SIGN };
+		CK_MECHANISM raw_sign = { CKM_ECDSA, NULL_PTR, 0 };
+		CK_BYTE input[32] = { 0 }, output[96];
+		CK_ULONG size;
+		CK_OBJECT_HANDLE key;
+		unsigned int verified, signed_before;
+		const CK_CHAR_PTR fixture = (CK_CHAR_PTR)"synthetic";
+		sc_pkcs11_mechanism_type_t *mt = sc_pkcs11_new_fw_mechanism(
+			CKM_ECDSA, &caps, CKK_EC, NULL, NULL, NULL);
+
+		assert(mt && sc_pkcs11_register_mechanism(&p11, mt, NULL) == CKR_OK);
+		sc_pkcs11_free_mechanism(&mt);
+		requires_reset = false;
+		generation = 0;
+		card_status = SC_READER_CARD_PRESENT;
+		assert(C_OpenSession(slot.id, CKF_SERIAL_SESSION, NULL, NULL, &can_session) == CKR_OK);
+		assert(C_Login(can_session, CKU_USER, NULL, 0) == CKR_OK);
+		assert(C_OpenSession(pin2_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &primary) == CKR_OK);
+		assert(C_OpenSession(pin2_slot.id, CKF_SERIAL_SESSION, NULL, NULL, &sibling) == CKR_OK);
+		assert(C_Login(primary, CKU_USER, fixture, 9) == CKR_OK);
+		key = pin2_key.handle;
+		verified = pin2_login_calls;
+		signed_before = sign_dispatches;
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OPERATION_NOT_INITIALIZED);
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		size = sizeof(output);
+		assert(C_Sign(primary, input, sizeof(input), output, &size) == CKR_USER_NOT_LOGGED_IN);
+		expect_state(primary, CKS_RO_USER_FUNCTIONS);
+		assert(pin2_login_calls == verified && sign_dispatches == signed_before);
+
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OK);
+		assert(C_SignInit(sibling, &raw_sign, key) == CKR_OK);
+		assert(C_Login(sibling, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_FUNCTION_FAILED);
+		size = sizeof(output);
+		assert(C_Sign(sibling, input, sizeof(input), output, &size) == CKR_USER_NOT_LOGGED_IN);
+		assert(C_Sign(primary, input, sizeof(input), NULL, &size) == CKR_OK && size == 96);
+		size = 1;
+		assert(C_Sign(primary, input, sizeof(input), output, &size) == CKR_BUFFER_TOO_SMALL);
+		assert(size == 96 && sign_dispatches == signed_before && pin2_login_calls == verified + 1);
+		sign_success = true;
+		assert(C_Sign(primary, input, sizeof(input), output, &size) == CKR_OK);
+		sign_success = false;
+		assert(sign_dispatches == signed_before + 1);
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		assert(C_Sign(primary, input, sizeof(input), output, &size) == CKR_USER_NOT_LOGGED_IN);
+
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OK);
+		assert(C_SessionCancel(primary, CKF_SIGN) == CKR_OK);
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OK);
+		assert(C_SignUpdate(primary, input, sizeof(input)) == CKR_OK);
+		assert(C_SignFinal(primary, NULL, &size) == CKR_OK && size == 96);
+		assert(C_SignFinal(primary, output, &size) == CKR_FUNCTION_FAILED);
+		assert(C_SignFinal(primary, output, &size) == CKR_OPERATION_NOT_INITIALIZED);
+
+		assert(C_SignInit(primary, &raw_sign, key) == CKR_OK);
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OK);
+		assert(C_Logout(primary) == CKR_OK);
+		assert(C_SignFinal(primary, output, &size) == CKR_OPERATION_NOT_INITIALIZED);
+		assert(C_Login(primary, CKU_USER, fixture, 9) == CKR_OK);
+		assert(C_SignInit(primary, &raw_sign, pin2_key.handle) == CKR_OK);
+		assert(C_Login(primary, CKU_CONTEXT_SPECIFIC, fixture, 9) == CKR_OK);
+		requires_reset = true;
+		assert(C_SignFinal(primary, output, &size) == CKR_OPERATION_NOT_INITIALIZED);
+		assert(sign_dispatches == signed_before + 2);
+		assert(C_CloseSession(sibling) == CKR_OK);
+		assert(C_CloseSession(primary) == CKR_OK);
+		assert(C_CloseSession(can_session) == CKR_OK);
+		sc_pkcs11_free_mechanism(&p11.mechanisms[0]);
+		free(p11.mechanisms);
+		p11.mechanisms = NULL;
+		p11.nmechanisms = 0;
 	}
 	/* D/F/G local-denial contract. The driver-facing SELECT tests cover
 	 * actual mock transport. Here inject its authorization result and

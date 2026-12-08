@@ -9,3 +9,6 @@
 
 Completing the application compatibility work in v0.3.1 is not a prerequisite
 for submitting the upstream pull request.
+
+The isolated v0.3.1 candidate passed Firefox, pyHanko and Okular qualification.
+System package qualification is pending. LibreOffice PDF export remains open.

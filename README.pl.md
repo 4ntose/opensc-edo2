@@ -97,3 +97,6 @@ Projekt bazuje na OpenSC i zachowuje jego historię, licencje oraz informacje o 
 Opiekun projektu: Marcin Antos ([@4ntose](https://github.com/4ntose)). Podziękowania dla twórców OpenSC, w tym Piotra Majkrzaka i Juhy Yrjöli za podstawy sterowników eDO i ISO7816.
 
 Projekt bazowy: https://github.com/OpenSC/OpenSC
+
+W v0.3.1 każda operacja podpisu PIN2 wymaga jawnego uwierzytelnienia.
+Zobacz [informacje o wydaniu](RELEASE-NOTES-0.3.1.md).

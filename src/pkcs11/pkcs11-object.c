@@ -712,6 +712,29 @@ out:
 }
 
 
+/* Called only after size-only and short-buffer exits. Missing per-use
+ * authorization ends this operation without logging out the token. */
+static CK_RV edo2_consume_sign_authorization(struct sc_pkcs11_session *session)
+{
+	struct sc_pkcs11_operation *op;
+	struct sc_pkcs11_slot *slot = session->slot;
+	CK_RV rv;
+
+	if (!pkcs11_edo2_slot(slot) || slot->edo2_role != PKCS11_EDO2_ROLE_PIN2)
+		return CKR_OK;
+	rv = session_get_operation(session, SC_PKCS11_OPERATION_SIGN, &op);
+	if (rv != CKR_OK)
+		return rv;
+	if (!op->edo2_sign_authorization ||
+			op->edo2_sign_authorization != slot->edo2_pace_generation ||
+			!pkcs11_edo2_authenticated(slot)) {
+		session_stop_operation(session, SC_PKCS11_OPERATION_SIGN);
+		return CKR_USER_NOT_LOGGED_IN;
+	}
+	op->edo2_sign_authorization = 0;
+	return CKR_OK;
+}
+
 CK_RV
 C_Sign(CK_SESSION_HANDLE hSession,		/* the session's handle */
 		CK_BYTE_PTR pData,		/* the data (digest) to be signed */
@@ -747,6 +770,9 @@ C_Sign(CK_SESSION_HANDLE hSession,		/* the session's handle */
 		goto out;
 	}
 
+	rv = edo2_consume_sign_authorization(session);
+	if (rv != CKR_OK)
+		goto out;
 	rv = sc_pkcs11_sign_update(session, pData, ulDataLen);
 	if (rv == CKR_OK) {
 		rv = restore_login_state(session->slot);
@@ -818,6 +844,9 @@ C_SignFinal(CK_SESSION_HANDLE hSession,		/* the session's handle */
 		*pulSignatureLen = length;
 		rv = pSignature ? CKR_BUFFER_TOO_SMALL : CKR_OK;
 	} else {
+		rv = edo2_consume_sign_authorization(session);
+		if (rv != CKR_OK)
+			goto out;
 		rv = restore_login_state(session->slot);
 		if (rv == CKR_OK)
 			rv = sc_pkcs11_sign_final(session, pSignature, pulSignatureLen);

@@ -397,6 +397,7 @@ struct sc_pkcs11_operation {
 	} mechanism_params;
 	struct sc_pkcs11_session *session;
 	void *		  priv_data;
+	uint64_t edo2_sign_authorization;
 };
 
 /* Find Operation */

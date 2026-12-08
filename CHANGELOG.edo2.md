@@ -1,5 +1,12 @@
 # OpenSC eDO2 changelog
 
+## v0.3.1
+
+- Require operation-specific PIN2 authentication for personal signing.
+- Bind authorization to the initialized signing operation and PACE
+  generation. Preserve it for size queries and short buffers.
+- Qualify PIN2 through pyHanko and Okular with the isolated release candidate.
+
 ## v0.3.0
 
 - Invalidate private handles and operations on role logout and retire stale

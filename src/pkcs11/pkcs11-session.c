@@ -402,6 +402,50 @@ static CK_RV edo2_record_login(struct sc_pkcs11_slot *slot)
 	return CKR_OK;
 }
 
+/* A card can hold only one outstanding PIN2 signing authorization.
+ * Keep the grant in the operation, whose private data already binds the key. */
+static CK_RV edo2_authorize_sign(struct sc_pkcs11_session *session,
+		CK_CHAR_PTR pin, CK_ULONG pin_len)
+{
+	struct sc_pkcs11_slot *slot = session->slot;
+	struct sc_pkcs11_operation *op;
+	uint64_t generation;
+	CK_RV rv;
+
+	if (slot->edo2_role != PKCS11_EDO2_ROLE_PIN2 ||
+			session_get_operation(session, SC_PKCS11_OPERATION_SIGN, &op) != CKR_OK)
+		return CKR_OPERATION_NOT_INITIALIZED;
+	if (slot->login_user != CKU_USER || !pkcs11_edo2_authenticated(slot))
+		return CKR_USER_NOT_LOGGED_IN;
+
+	for (size_t i = 0; i < list_size(&sessions); i++) {
+		struct sc_pkcs11_session *other = list_get_at(&sessions, i);
+		struct sc_pkcs11_operation *sign;
+
+		if (other->slot == slot &&
+				session_get_operation(other, SC_PKCS11_OPERATION_SIGN, &sign) == CKR_OK &&
+				sign->edo2_sign_authorization)
+			return CKR_FUNCTION_FAILED;
+	}
+
+	if (!slot->p11card->framework || !slot->p11card->framework->login)
+		return CKR_FUNCTION_NOT_SUPPORTED;
+	generation = slot->edo2_pace_generation;
+	/* Use the normal eDO2 CHV command and PKCS#15 path; no discovery,
+	 * credential cache, implicit VERIFY, or synthetic authentication. */
+	rv = slot->p11card->framework->login(slot, CKU_CONTEXT_SPECIFIC, pin, pin_len);
+	if (rv != CKR_OK) {
+		session_stop_operation(session, SC_PKCS11_OPERATION_SIGN);
+		return reset_login_state(slot, rv);
+	}
+	rv = reset_login_state(slot, rv);
+	if (generation != slot->edo2_pace_generation || !pkcs11_edo2_authenticated(slot) ||
+			session_get_operation(session, SC_PKCS11_OPERATION_SIGN, &op) != CKR_OK)
+		return CKR_USER_NOT_LOGGED_IN;
+	op->edo2_sign_authorization = generation;
+	return CKR_OK;
+}
+
 CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 	      CK_USER_TYPE userType,	/* the user type */
 	      CK_CHAR_PTR pPin,	/* the user's PIN */
@@ -434,7 +478,7 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession,	/* the session's handle */
 				(unsigned long)slot->edo2_role, (unsigned long)userType);
 	if (pkcs11_edo2_slot(slot) && userType != CKU_USER) {
 		rv = userType == CKU_CONTEXT_SPECIFIC ?
-			CKR_OPERATION_NOT_INITIALIZED : CKR_USER_TYPE_INVALID;
+			edo2_authorize_sign(session, pPin, ulPinLen) : CKR_USER_TYPE_INVALID;
 		goto out;
 	}
 

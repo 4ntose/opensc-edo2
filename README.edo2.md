@@ -1,4 +1,4 @@
-# OpenSC eDO2 v0.3.0 on Debian 13
+# OpenSC eDO2 v0.3.1 on Debian 13
 
 This release supports the Polish e-Dowód 2.1 personal-signature key through
 PKCS#11. The tested PDF workflow uses pyHanko with ECDSA P-384 and SHA-384.
@@ -44,3 +44,6 @@ checks.
 - PIN changes and PUK are outside this release's qualification.
 
 See the [v0.3.0 release notes](RELEASE-NOTES-0.3.0.md) for session, PC/SC and concurrent PACE limitations.
+
+PIN2 in v0.3.1 requires explicit authentication for each signing operation.
+See the [v0.3.1 release notes](RELEASE-NOTES-0.3.1.md) for client compatibility.
